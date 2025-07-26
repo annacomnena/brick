@@ -1,0 +1,109 @@
+{
+  "health": {
+    "dependencies": {
+      "numpy": "OK",
+      "shapely": "OK",
+      "flask": "OK",
+      "flask_cors": "OK"
+    },
+    "modules": {
+      "tileopt.optimizer": "OK",
+      "tileopt.presets": "OK",
+      "tileopt.geometry_utils": "OK",
+      "tileopt.evaluation": "OK"
+    },
+    "data_integrity": {
+      "tile_presets": 14,
+      "weight_presets": 5
+    },
+    "overall_status": "HEALTHY"
+  },
+  "algorithm": {
+    "test_cases": [
+      {
+        "name": "小型矩形区域",
+        "execution_time": 2.48477840423584,
+        "expected_time": 2.0,
+        "performance_ratio": 1.24238920211792,
+        "success": true,
+        "metrics": {
+          "waste_ratio": 0.0,
+          "full_tile_ratio": 1.0,
+          "complexity_score": 0.0,
+          "coverage_ratio": 0.6,
+          "efficiency_score": 0.6,
+          "composite_score": 0.8999999999999999,
+          "statistics": {
+            "total_area": 800000.0,
+            "covered_area": 480000.0,
+            "full_tile_area": 480000.0,
+            "cut_tile_area": 0,
+            "waste_area": 0.0,
+            "total_tiles": 12,
+            "full_tiles": 12,
+            "cut_tiles": 0
+          }
+        }
+      },
+      {
+        "name": "中型L形区域",
+        "execution_time": 3.8668055534362793,
+        "expected_time": 5.0,
+        "performance_ratio": 0.7733611106872559,
+        "success": true,
+        "metrics": {
+          "waste_ratio": 0.010763021333845938,
+          "full_tile_ratio": 0.8604651162790697,
+          "complexity_score": 0.13953488372093023,
+          "coverage_ratio": 0.8955197912135711,
+          "efficiency_score": 0.8858812925958581,
+          "composite_score": 0.9078603437288204,
+          "statistics": {
+            "total_area": 1900000.0,
+            "covered_area": 1701487.603305785,
+            "full_tile_area": 1480000.0,
+            "cut_tile_area": 221487.6033057851,
+            "waste_area": 18512.396694215015,
+            "total_tiles": 43,
+            "full_tiles": 37,
+            "cut_tiles": 6
+          }
+        }
+      },
+      {
+        "name": "复杂多边形区域",
+        "execution_time": 11.992319107055664,
+        "expected_time": 8.0,
+        "performance_ratio": 1.499039888381958,
+        "success": true,
+        "metrics": {
+          "waste_ratio": 0.0,
+          "full_tile_ratio": 1.0,
+          "complexity_score": 0.0,
+          "coverage_ratio": 0.8713235294117647,
+          "efficiency_score": 0.8713235294117647,
+          "composite_score": 0.9678308823529411,
+          "statistics": {
+            "total_area": 2720000.0,
+            "covered_area": 2370000.0,
+            "full_tile_area": 2370000.0,
+            "cut_tile_area": 0,
+            "waste_area": 0.0,
+            "total_tiles": 237,
+            "full_tiles": 237,
+            "cut_tiles": 0
+          }
+        }
+      }
+    ],
+    "summary": {
+      "total_tests": 3,
+      "successful_tests": 3,
+      "success_rate": 1.0,
+      "avg_execution_time": 6.114634354909261,
+      "median_execution_time": 3.8668055534362793,
+      "max_execution_time": 11.992319107055664,
+      "min_execution_time": 2.48477840423584
+    }
+  }
+}

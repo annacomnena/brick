@@ -1,0 +1,28 @@
+# 1. 核心忽略项
+/codedoc/
+/Ref/
+/tile_optimizer/frontend/node_modules/
+/tile_optimizer/frontend/.vite/
+
+# 2. Python 相关
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+
+# 3. IDE & 编辑器
+.vscode/
+
+# 4. 测试与构建产物
+.pytest_cache/
+htmlcov/
+.coverage
+build/
+dist/
+*.egg-info
+
+# 5. 输出与日志
+/demo_output/
+/tile_optimizer/output/
+*.log

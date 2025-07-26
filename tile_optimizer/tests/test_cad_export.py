@@ -1,0 +1,75 @@
+import unittest
+import os
+import sys
+import tempfile
+import ezdxf
+
+# 将 web_api 目录添加到 sys.path
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'web_api')))
+
+# 现在可以从 app 模块导入
+from app import generate_dxf_from_layout
+
+class TestCadExport(unittest.TestCase):
+
+    def setUp(self):
+        """在每个测试前运行，设置测试环境。"""
+        self.test_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), 'temp_test_outputs'))
+        os.makedirs(self.test_dir, exist_ok=True)
+
+    def tearDown(self):
+        """在每个测试后运行，清理测试环境。"""
+        import shutil
+        if os.path.exists(self.test_dir):
+            shutil.rmtree(self.test_dir)
+
+    def test_generate_dxf_from_layout(self):
+        """
+        测试 generate_dxf_from_layout 函数是否能成功生成一个有效的DXF文件。
+        """
+        # 1. 准备模拟数据
+        layout_data = {
+            'boundary_cm': [[0, 0], [200, 0], [200, 100], [0, 100]],
+            'all_tiles': [
+                {'bounds': [[0, 0], [100, 0], [100, 50], [0, 50]]},
+                {'bounds': [[100, 0], [200, 0], [200, 50], [100, 50]]},
+                {'bounds': [[0, 50], [100, 50], [100, 100], [0, 100]]},
+                {'bounds': [[100, 50], [200, 50], [200, 100], [100, 100]]},
+            ],
+            'metrics': {
+                'composite_score': 0.95,
+                'waste_ratio': 0.05,
+                'full_tile_ratio': 1.0,
+                'coverage_ratio': 1.0,
+            }
+        }
+
+        # 2. 定义输出文件路径
+        output_filename = os.path.join(self.test_dir, "test_export.dxf")
+
+        # 3. 调用被测试的函数
+        generate_dxf_from_layout(layout_data, output_filename)
+
+        # 4. 验证结果
+        self.assertTrue(os.path.exists(output_filename), "DXF 文件未在项目测试目录中被创建")
+        self.assertGreater(os.path.getsize(output_filename), 0, "DXF 文件为空")
+
+        # 5. (可选但推荐) 读取并检查DXF文件内容
+        try:
+            doc = ezdxf.readfile(output_filename)
+            msp = doc.modelspace()
+            
+            # 应该有 1 个边界 + 4 个瓦片 = 5 个 LWPOLYLINE 实体
+            polylines = list(msp.query('LWPOLYLINE'))
+            self.assertEqual(len(polylines), 5, "DXF文件中的多段线数量不正确")
+
+            # 检查图层是否存在
+            self.assertIn('Tiles', doc.layers, "Tiles 图层未创建")
+            self.assertIn('Boundary', doc.layers, "Boundary 图层未创建")
+            self.assertIn('Text', doc.layers, "Text 图层未创建")
+
+        except ezdxf.DXFStructureError as e:
+            self.fail(f"生成的DXF文件无效或已损坏: {e}")
+
+if __name__ == '__main__':
+    unittest.main()

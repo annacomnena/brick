@@ -1,0 +1,41 @@
+{
+  "health": {
+    "dependencies": {
+      "numpy": "OK",
+      "shapely": "OK",
+      "flask": "OK",
+      "flask_cors": "OK"
+    },
+    "modules": {
+      "tileopt.optimizer": "OK",
+      "tileopt.presets": "OK",
+      "tileopt.geometry_utils": "OK",
+      "tileopt.evaluation": "OK"
+    },
+    "data_integrity": {
+      "tile_presets": 14,
+      "weight_presets": 5
+    },
+    "overall_status": "HEALTHY"
+  },
+  "algorithm": {
+    "test_cases": [
+      {
+        "name": "小型矩形区域",
+        "error": "'OptimizationResult' object has no attribute 'get'",
+        "success": false
+      },
+      {
+        "name": "中型L形区域",
+        "error": "'OptimizationResult' object has no attribute 'get'",
+        "success": false
+      },
+      {
+        "name": "复杂多边形区域",
+        "error": "'OptimizationResult' object has no attribute 'get'",
+        "success": false
+      }
+    ],
+    "summary": {}
+  }
+}
