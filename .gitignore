@@ -1,6 +1,8 @@
 # 1. 核心忽略项
 /codedoc/
 /Ref/
+/plans/
+/debug/
 /tile_optimizer/frontend/node_modules/
 /tile_optimizer/frontend/.vite/
 

@@ -14,6 +14,9 @@ ezdxf>=1.0.0
 # 几何计算加速
 numba>=0.56.0
 
+# GPU 加速（可选，需要NVIDIA GPU和CUDA环境）
+cupy-cuda11x
+
 # 可选：高性能几何库
 # clipper2>=1.0.0
 
