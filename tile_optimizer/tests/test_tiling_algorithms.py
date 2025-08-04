@@ -93,5 +93,46 @@ class TestSingleTilePlacement(unittest.TestCase):
         self.assertEqual(layout.get_total_tiles(), 0, "在过小的三角形中不应放置任何砖块")
         print(f"[TestSmallTriangle] 成功验证在小图形上不放置任何砖块。")
 
+    def test_layout_on_c_shape_with_new_generator(self):
+        """
+        测试用例 4: 使用新的默认生成器在C形多边形上进行布局
+        目的: 验证 simulate_layout 在使用新的洪水填充算法时，能有效处理凹多边形，并达到高覆盖率。
+        """
+        # 1. 构造测试数据
+        polygon = [(0, 0), (200, 0), (200, 200), (150, 200), (150, 50), (50, 50), (50, 200), (0, 200)]
+        shapely_polygon = ShapelyPolygon(polygon)
+        params = self.base_params.copy()
+
+        # 2. 调用待测试函数 (默认使用新的 generate_adaptive_flood_fill_grid)
+        layout = simulate_layout(polygon, params, shapely_polygon)
+
+        # 3. 断言结果
+        self.assertIsInstance(layout, TileLayout)
+        self.assertGreater(layout.get_total_tiles(), 0, "在C形多边形中应能放置砖块")
+
+        # 4. 验证覆盖率
+        # 这是对新算法集成效果的关键验证
+        from tileopt.geometry_adapter import get_geometry_adapter
+        adapter = get_geometry_adapter('shapely')
+        
+        full_tiles = [layout.get_full_tile_at(i) for i in range(layout.get_full_tile_count())]
+        all_tiles_geom = [adapter.create_polygon(t['bounds']) for t in full_tiles + layout.cut_tiles]
+        
+        if not all_tiles_geom:
+            total_coverage_area = 0
+        else:
+            union_of_tiles = adapter.union_many(all_tiles_geom)
+            # 确保与原始多边形求交集时，类型匹配
+            target_polygon_geom = adapter.create_polygon(polygon)
+            intersected_geom = adapter.intersection(union_of_tiles, target_polygon_geom)
+            total_coverage_area = adapter.get_area(intersected_geom)
+
+        target_area = adapter.get_area(adapter.create_polygon(polygon))
+        coverage_ratio = total_coverage_area / target_area if target_area > 0 else 0
+        
+        print(f"[TestCShape] C形布局砖块数: {layout.get_total_tiles()}, 覆盖率: {coverage_ratio:.4f}")
+        self.assertGreater(coverage_ratio, 0.95, "新算法在C形多边形上的覆盖率应高于95%")
+
+
 if __name__ == '__main__':
     unittest.main()

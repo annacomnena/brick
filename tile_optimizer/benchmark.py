@@ -49,23 +49,28 @@ class BenchmarkRunner:
         health_results = self.check_system_health()
         self.results['health'] = health_results
         
-        # 2. 核心算法性能测试
-        print("\n2. 核心算法性能测试...")
+        # 2. 核心算法性能测试 (CPU)
+        print("\n2. 核心算法性能测试 (CPU)...")
         algorithm_results = self.test_algorithm_performance()
-        self.results['algorithm'] = algorithm_results
+        self.results['algorithm_cpu'] = algorithm_results
+
+        # 3. 核心算法性能测试 (GPU)
+        print("\n3. 核心算法性能测试 (GPU)...")
+        gpu_algorithm_results = self.test_gpu_algorithm_performance()
+        self.results['algorithm_gpu'] = gpu_algorithm_results
         
-        # 3. API接口测试
-        print("\n3. API接口测试...")
+        # 4. API接口测试
+        print("\n4. API接口测试...")
         api_results = self.test_api_endpoints()
         self.results['api'] = api_results
         
-        # 4. 压力测试
-        print("\n4. 压力测试...")
+        # 5. 压力测试
+        print("\n5. 压力测试...")
         stress_results = self.test_stress()
         self.results['stress'] = stress_results
         
-        # 5. 生成报告
-        print("\n5. 生成测试报告...")
+        # 6. 生成报告
+        print("\n6. 生成测试报告...")
         self.generate_report()
         
         return self.results
@@ -232,6 +237,96 @@ class BenchmarkRunner:
         
         return results
     
+    def test_gpu_algorithm_performance(self) -> Dict[str, Any]:
+        """测试 GPU 加速的核心算法性能"""
+        results = {
+            'test_cases': [],
+            'summary': {}
+        }
+        
+        # 检查 GPU 环境
+        try:
+            # 从重构后的正确位置导入
+            from tileopt.gpu.gpu_optimizer import GPU_ENABLED
+            if not GPU_ENABLED:
+                print("  ⚠ GPU 环境不可用，跳过 GPU 性能测试。")
+                results['summary']['status'] = 'SKIPPED'
+                return results
+        except (ImportError, ModuleNotFoundError):
+            print("  ⚠ GPU 模块导入失败，跳过 GPU 性能测试。")
+            results['summary']['status'] = 'SKIPPED'
+            return results
+
+        print("  [GPU] 开始 GPU 算法性能测试...")
+
+        test_cases = [
+            {
+                'name': '小型矩形区域 (grid_gpu)',
+                'polygon': [(0, 0), (1000, 0), (1000, 800), (0, 800)],
+                'tile_preset': '200x200',
+                'method': 'grid_gpu',
+                'expected_time': 0.5
+            },
+            {
+                'name': '中型L形区域 (random_gpu)',
+                'polygon': [(0, 0), (1500, 0), (1500, 1000), (800, 1000), (800, 1500), (0, 1500)],
+                'tile_preset': '200x200',
+                'method': 'random_gpu',
+                'expected_time': 1.0
+            },
+        ]
+        
+        weight_presets = get_weight_presets()
+        
+        for i, test_case in enumerate(test_cases, 1):
+            print(f"  测试用例 {i}: {test_case['name']}")
+            
+            try:
+                opt_params = get_optimization_params(tile_preset=test_case['tile_preset'])
+                opt_params.eval_weights = weight_presets['平衡']
+
+                start_time = time.time()
+                result = self.optimizer.optimize(
+                    polygon=test_case['polygon'],
+                    opt_params=opt_params,
+                    method=test_case['method']
+                )
+                execution_time = time.time() - start_time
+                
+                test_result = {
+                    'name': test_case['name'],
+                    'execution_time': execution_time,
+                    'expected_time': test_case['expected_time'],
+                    'success': result is not None,
+                    'metrics': result.best_metrics.to_dict() if result and result.best_metrics else {}
+                }
+                
+                results['test_cases'].append(test_result)
+                
+                status = "✓" if execution_time <= test_case['expected_time'] * 2.0 else "⚠"
+                print(f"    {status} 执行时间: {execution_time:.3f}s (预期: {test_case['expected_time']}s)")
+                
+            except Exception as e:
+                import traceback
+                print(f"    ✗ 测试失败: {str(e)}")
+                traceback.print_exc()
+                results['test_cases'].append({
+                    'name': test_case['name'],
+                    'error': str(e),
+                    'success': False
+                })
+        
+        successful_tests = [t for t in results['test_cases'] if t.get('success', False)]
+        if successful_tests:
+            execution_times = [t['execution_time'] for t in successful_tests]
+            results['summary'] = {
+                'total_tests': len(test_cases),
+                'successful_tests': len(successful_tests),
+                'avg_execution_time': statistics.mean(execution_times)
+            }
+            print(f"  汇总: {len(successful_tests)}/{len(test_cases)} GPU 测试通过")
+        
+        return results
     def test_api_endpoints(self) -> Dict[str, Any]:
         """测试API接口"""
         results = {
@@ -603,20 +698,37 @@ def main():
                        help='API服务器地址 (默认: http://localhost:5000)')
     parser.add_argument('--skip-api', action='store_true',
                        help='跳过API测试（仅测试核心算法）')
+    parser.add_argument('--only-gpu', action='store_true',
+                       help='仅运行GPU性能测试')
     
     args = parser.parse_args()
     
     # 创建benchmark运行器
     runner = BenchmarkRunner(api_base_url=args.api_url)
     
-    if args.skip_api:
+    if args.only_gpu:
+        print("仅运行 GPU 性能测试...")
+        gpu_results = runner.test_gpu_algorithm_performance()
+        runner.results = {'algorithm_gpu': gpu_results}
+        # Manually generate a simplified report for the GPU test
+        print("\n--- GPU Test Report ---")
+        summary = runner.results.get('algorithm_gpu', {}).get('summary', {})
+        if summary.get('status') == 'SKIPPED':
+            print("Status: SKIPPED")
+        else:
+            print(f"Status: {summary.get('successful_tests', 0)}/{summary.get('total_tests', 0)} tests passed.")
+            if summary.get('avg_execution_time'):
+                print(f"Average Execution Time: {summary['avg_execution_time']:.3f}s")
+    elif args.skip_api:
         print("跳过API测试，仅运行核心算法测试...")
         # 只运行算法测试
         health_results = runner.check_system_health()
         algorithm_results = runner.test_algorithm_performance()
+        gpu_algorithm_results = runner.test_gpu_algorithm_performance()
         runner.results = {
             'health': health_results,
-            'algorithm': algorithm_results
+            'algorithm_cpu': algorithm_results,
+            'algorithm_gpu': gpu_algorithm_results
         }
         runner.generate_report()
     else:

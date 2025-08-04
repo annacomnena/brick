@@ -115,17 +115,15 @@ def calc_metrics(layout: TileLayout, target_polygon: List[Tuple[float, float]],
         
         # 使用新的方式计算面积
         metrics.full_tile_area = metrics.full_tiles * standard_tile_area
-        metrics.cut_tile_area = sum(tile.get('area', 0) for tile in layout.cut_tiles)
+        
+        # V3兼容: 直接从layout对象获取裁切砖块的统计数据
+        metrics.cut_tile_area = layout.cut_tiles_area
         metrics.covered_area = metrics.full_tile_area + metrics.cut_tile_area
-        
-        # 改进的浪费面积计算
-        cut_tile_waste = 0.0
-        for tile in layout.cut_tiles:
-            # 裁切砖的浪费面积 = 整砖面积 - 实际使用面积
-            used_area = tile.get('area', 0)
-            cut_tile_waste += max(0, standard_tile_area - used_area)
-        
-        metrics.waste_area = cut_tile_waste
+
+        # V3兼容: 改进的浪费面积计算
+        # 浪费面积 = (裁切砖数量 * 标准砖面积) - 裁切砖总使用面积
+        cut_tile_waste = (metrics.cut_tiles * standard_tile_area) - metrics.cut_tile_area
+        metrics.waste_area = max(0, cut_tile_waste)
         
         # 计算各项指标
         total_material_area = metrics.full_tile_area + (metrics.cut_tiles * standard_tile_area)
@@ -245,8 +243,8 @@ def calc_coverage_ratio(covered_area: float, target_area: float) -> float:
     if target_area <= 0:
         return 0.0
     ratio = covered_area / target_area
-    # 覆盖率可能超过100%（重叠情况），但一般不限制上限
-    return max(0.0, ratio)
+    # 覆盖率不应超过100%，即使铺设面积更大
+    return max(0.0, min(1.0, ratio))
 
 
 def calc_complexity_score(cut_tiles: int, total_tiles: int) -> float:
@@ -455,12 +453,12 @@ def compare_layouts(layouts: List[Tuple[TileLayout, str]],
     return results
 
 
-def generate_evaluation_report(metrics: dict, description: str = "") -> str:
+def generate_evaluation_report(metrics: EvaluationMetrics, description: str = "") -> str:
     """
     生成评估报告
 
     Args:
-        metrics: 评估指标 (字典)
+        metrics: 评估指标对象
         description: 方案描述
 
     Returns:
@@ -472,28 +470,25 @@ def generate_evaluation_report(metrics: dict, description: str = "") -> str:
         report.append(f"方案描述: {description}")
         report.append("=" * 50)
 
-    # 从 metrics 字典中安全地获取 'statistics' 子字典
-    stats = metrics.get('statistics', {})
-
     report.append("评估指标:")
-    report.append(f"  综合评分: {metrics.get('composite_score', 0):.3f}")
-    report.append(f"  材料浪费率: {metrics.get('waste_ratio', 0):.1%}")
-    report.append(f"  整砖比例: {metrics.get('full_tile_ratio', 0):.1%}")
-    report.append(f"  覆盖率: {metrics.get('coverage_ratio', 0):.1%}")
-    report.append(f"  复杂度评分: {metrics.get('complexity_score', 0):.3f}")
-    report.append(f"  效率评分: {metrics.get('efficiency_score', 0):.3f}")
+    report.append(f"  综合评分: {metrics.composite_score:.3f}")
+    report.append(f"  材料浪费率: {metrics.waste_ratio:.1%}")
+    report.append(f"  整砖比例: {metrics.full_tile_ratio:.1%}")
+    report.append(f"  覆盖率: {metrics.coverage_ratio:.1%}")
+    report.append(f"  复杂度评分: {metrics.complexity_score:.3f}")
+    report.append(f"  效率评分: {metrics.efficiency_score:.3f}")
 
     report.append("\n详细统计:")
-    report.append(f"  目标面积: {stats.get('total_area', 0):.2f} cm²")
-    report.append(f"  覆盖面积: {stats.get('covered_area', 0):.2f} cm²")
-    report.append(f"  整砖面积: {stats.get('full_tile_area', 0):.2f} cm²")
-    report.append(f"  裁切砖面积: {stats.get('cut_tile_area', 0):.2f} cm²")
-    report.append(f"  浪费面积: {stats.get('waste_area', 0):.2f} cm²")
+    report.append(f"  目标面积: {metrics.total_area:.2f} cm²")
+    report.append(f"  覆盖面积: {metrics.covered_area:.2f} cm²")
+    report.append(f"  整砖面积: {metrics.full_tile_area:.2f} cm²")
+    report.append(f"  裁切砖面积: {metrics.cut_tile_area:.2f} cm²")
+    report.append(f"  浪费面积: {metrics.waste_area:.2f} cm²")
 
     report.append("\n砖块统计:")
-    report.append(f"  总砖块数: {stats.get('total_tiles', 0)}")
-    report.append(f"  整砖数: {stats.get('full_tiles', 0)}")
-    report.append(f"  裁切砖数: {stats.get('cut_tiles', 0)}")
+    report.append(f"  总砖块数: {metrics.total_tiles}")
+    report.append(f"  整砖数: {metrics.full_tiles}")
+    report.append(f"  裁切砖数: {metrics.cut_tiles}")
 
     return "\n".join(report)
 

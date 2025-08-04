@@ -8,7 +8,7 @@
 import numpy as np
 from typing import List, Tuple, Optional, Union
 import math
-from shapely.geometry import Point, Polygon
+from .geometry_adapter import get_geometry_adapter, GeometryObject
 
 
 def is_point_in_poly(px: float, py: float, verts: List[Tuple[float, float]]) -> bool:
@@ -34,15 +34,62 @@ def is_point_in_poly(px: float, py: float, verts: List[Tuple[float, float]]) -> 
         if not (math.isfinite(px) and math.isfinite(py)):
             raise ValueError("测试点坐标必须为有效的数值")
         
-        polygon = Polygon(verts).convex_hull
+        from shapely.geometry import Point, Polygon
+        polygon = Polygon(verts)
         point = Point(px, py)
         
         # 使用 `touches` 判断点是否在边界上，`contains` 判断是否在内部
-        return polygon.contains(point) or polygon.touches(point)
+        # 添加小的缓冲区以处理边缘情况和浮点精度问题
+        if polygon.contains(point) or polygon.touches(point):
+            return True
+        
+        # 对于非常接近边界的点，使用小的缓冲区进行二次检查
+        buffer_distance = 1e-6  # 很小的缓冲区距离
+        buffered_point = point.buffer(buffer_distance)
+        return polygon.intersects(buffered_point)
 
     except Exception as e:
         # 捕获 Shapely 可能抛出的异常，并包装为 ValueError
         raise ValueError(f"几何对象创建或判断失败: {e}")
+
+
+def is_point_in_poly_unified(px: float, py: float, verts: List[Tuple[float, float]], 
+                            engine: str = 'pythonocc') -> bool:
+    """
+    使用几何库抽象层判断点是否在多边形内部（包含边界）
+    
+    Args:
+        px, py: 测试点坐标
+        verts: 多边形顶点列表 [(x1,y1), (x2,y2), ...]
+        engine: 几何引擎 ('pythonocc', 'shapely')
+    
+    Returns:
+        bool: True表示点在多边形内部或边界上
+    
+    Raises:
+        ValueError: 当多边形顶点数少于3个或坐标无效时
+    """
+    # 输入校验
+    if not verts or len(verts) < 3:
+        raise ValueError("多边形至少需要3个顶点")
+    
+    try:
+        px, py = float(px), float(py)
+        if not (math.isfinite(px) and math.isfinite(py)):
+            raise ValueError("测试点坐标必须为有效的数值")
+        
+        # 使用几何库抽象层
+        adapter = get_geometry_adapter(engine)
+        polygon = adapter.create_polygon(verts)
+        
+        return adapter.contains_point(polygon, (px, py))
+
+    except Exception as e:
+        # 如果指定引擎失败，回退到 Shapely
+        if engine != 'shapely':
+            return is_point_in_poly(px, py, verts)
+        else:
+            raise ValueError(f"几何对象创建或判断失败: {e}")
 
 
 def segment_intersection(p1: Tuple[float, float], p2: Tuple[float, float], 
@@ -476,6 +523,33 @@ def rotate_point(point: Tuple[float, float], center: Tuple[float, float],
     return (new_x + cx, new_y + cy)
 
 
+def rotate_polygon(polygon: List[Tuple[float, float]], angle: float, 
+                  center: Optional[Tuple[float, float]] = None) -> List[Tuple[float, float]]:
+    """
+    旋转多边形
+    
+    Args:
+        polygon: 多边形顶点列表
+        angle: 旋转角度（弧度）
+        center: 旋转中心，默认为多边形质心
+    
+    Returns:
+        旋转后的多边形顶点列表
+    """
+    if not polygon:
+        return []
+    
+    # 如果没有指定中心，使用多边形质心
+    if center is None:
+        # 计算质心（简单平均）
+        center_x = sum(p[0] for p in polygon) / len(polygon)
+        center_y = sum(p[1] for p in polygon) / len(polygon)
+        center = (center_x, center_y)
+    
+    # 旋转每个顶点
+    return [rotate_point(point, center, angle) for point in polygon]
+
+
 def create_rectangle_bounds(center_x: float, center_y: float, 
                            width: float, height: float, angle: float = 0.0) -> List[Tuple[float, float]]:
     """
@@ -571,6 +645,39 @@ def coordinate_to_grid(x: float, y: float, grid_width: float, grid_height: float
     return (grid_x, grid_y)
 
 
+def rotate_polygon_around_center(polygon: List[Tuple[float, float]], angle: float) -> List[Tuple[float, float]]:
+    """
+    使用 Shapely 精确绕多边形质心旋转多边形。
+
+    Args:
+        polygon: 多边形顶点列表。
+        angle: 旋转角度（弧度）。
+
+    Returns:
+        旋转后的多边形顶点列表（不包含闭合的最后一个点）。
+    """
+    if not polygon:
+        return []
+
+    try:
+        from shapely.geometry import Polygon
+        from shapely.affinity import rotate as shapely_rotate
+    except ImportError:
+        # 如果未安装 Shapely，则回退到顶点平均方法
+        center_x = sum(p[0] for p in polygon) / len(polygon)
+        center_y = sum(p[1] for p in polygon) / len(polygon)
+        center = (center_x, center_y)
+        return [rotate_point(p, center, angle) for p in polygon]
+
+    # 创建 Shapely 多边形并旋转（Shapely rotate 默认角度单位为度）
+    poly = Polygon(polygon)
+    # 使用真实质心而非外边界平均
+    rotated_poly = shapely_rotate(poly, angle, origin='centroid', use_radians=True)
+
+    # 返回旋转后的外环坐标（去掉闭合点）
+    return list(rotated_poly.exterior.coords)[:-1]
+
+
 def grid_to_coordinate(grid_x: int, grid_y: int, grid_width: float, grid_height: float,
                       offset_x: float = 0.0, offset_y: float = 0.0) -> Tuple[float, float]:
     """
@@ -607,3 +714,120 @@ def grid_to_coordinate(grid_x: int, grid_y: int, grid_width: float, grid_height:
     y = grid_y * grid_height + offset_y
     
     return (x, y)
+
+
+def polygon_area_unified(verts: List[Tuple[float, float]], 
+                        holes: Optional[List[List[Tuple[float, float]]]] = None,
+                        engine: str = 'pythonocc') -> float:
+    """
+    使用几何库抽象层计算多边形面积
+    
+    Args:
+        verts: 外边界多边形顶点列表
+        holes: 孔洞多边形列表，每个孔洞为一个顶点列表
+        engine: 几何引擎 ('pythonocc', 'shapely')
+    
+    Returns:
+        多边形面积（绝对值，已减去孔洞面积）
+    
+    Raises:
+        ValueError: 当输入参数无效时
+    """
+    # 输入校验
+    if not verts or len(verts) < 3:
+        raise ValueError("多边形至少需要3个顶点")
+    
+    try:
+        # 使用几何库抽象层
+        adapter = get_geometry_adapter(engine)
+        
+        if holes:
+            # 创建带孔洞的多边形
+            polygon = adapter.create_polygon_with_holes(verts, holes)
+        else:
+            # 创建简单多边形
+            polygon = adapter.create_polygon(verts)
+        
+        return abs(adapter.get_area(polygon))
+
+    except Exception as e:
+        # 如果指定引擎失败，回退到原始算法
+        if engine != 'shapely':
+            return polygon_area(verts, holes)
+        else:
+            raise ValueError(f"多边形面积计算失败: {e}")
+
+
+def polygon_bounds_unified(verts: List[Tuple[float, float]], 
+                          engine: str = 'pythonocc') -> Tuple[float, float, float, float]:
+    """
+    使用几何库抽象层计算多边形边界框
+    
+    Args:
+        verts: 多边形顶点列表
+        engine: 几何引擎 ('pythonocc', 'shapely')
+    
+    Returns:
+        (min_x, min_y, max_x, max_y)
+    
+    Raises:
+        ValueError: 当输入参数无效时
+    """
+    # 输入校验
+    if not verts:
+        raise ValueError("多边形顶点列表不能为空")
+    
+    try:
+        # 使用几何库抽象层
+        adapter = get_geometry_adapter(engine)
+        polygon = adapter.create_polygon(verts)
+        
+        return adapter.get_bounds(polygon)
+
+    except Exception as e:
+        # 如果指定引擎失败，回退到原始算法
+        if engine != 'shapely':
+            return polygon_bounds(verts)
+        else:
+            raise ValueError(f"多边形边界框计算失败: {e}")
+
+
+def rotate_polygon_unified(polygon: List[Tuple[float, float]], angle: float,
+                          engine: str = 'pythonocc') -> List[Tuple[float, float]]:
+    """
+    使用几何库抽象层绕多边形质心旋转多边形
+    
+    Args:
+        polygon: 多边形顶点列表
+        angle: 旋转角度（弧度）
+        engine: 几何引擎 ('pythonocc', 'shapely')
+    
+    Returns:
+        旋转后的多边形顶点列表
+    
+    Raises:
+        ValueError: 当输入参数无效时
+    """
+    if not polygon:
+        return []
+    
+    try:
+        # 使用几何库抽象层
+        adapter = get_geometry_adapter(engine)
+        poly_geom = adapter.create_polygon(polygon)
+        
+        # 获取质心
+        centroid = adapter.get_centroid(poly_geom)
+        
+        # 执行旋转
+        rotated_geom = adapter.rotate(poly_geom, angle, centroid)
+        
+        # 获取旋转后的顶点
+        return adapter.get_vertices(rotated_geom)
+
+    except Exception as e:
+        # 如果指定引擎失败，回退到原始算法
+        if engine != 'shapely':
+            return rotate_polygon_around_center(polygon, angle)
+        else:
+            raise ValueError(f"多边形旋转失败: {e}")

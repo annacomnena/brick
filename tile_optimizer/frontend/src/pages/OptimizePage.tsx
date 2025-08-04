@@ -1,9 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Card, Row, Col, Form, Select, Button, message, Progress, Typography, Space, Divider, InputNumber, Descriptions, Modal, Input } from 'antd';
+import { Card, Row, Col, Form, Select, Button, message, Progress, Typography, Space, Divider, InputNumber, Descriptions, Modal, Input, Radio, Tag } from 'antd';
 import { Stage, Layer, Line, Circle } from 'react-konva';
 import { PlayCircleOutlined, ClearOutlined, StopOutlined, SaveOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
-import { startOptimization, getOptimizationStatus, getOptimizationResult, stopOptimization, getPresets, saveTilePreset } from '../services/api';
+import { startOptimization, getOptimizationStatus, getOptimizationResult, stopOptimization, getPresets, saveTilePreset, getGeometryEngine, GeometryEngineInfo } from '../services/api';
 import { useOptimizationStore } from '../stores/optimizationStore';
 import HelpTooltip from '../components/HelpTooltip';
 import { optimizePageHelp } from '../config/helpContent';
@@ -52,6 +52,11 @@ const OptimizePage: React.FC = () => {
   // --- 新增状态，用于保存自定义预设 ---
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [newPresetName, setNewPresetName] = useState('');
+  
+  // --- 几何引擎状态 ---
+  const [geometryEngine, setGeometryEngine] = useState<GeometryEngineInfo | null>(null);
+  const [engineLoading, setEngineLoading] = useState(true);
+  const [selectedEngine, setSelectedEngine] = useState<string>('');
 
   // 动态设置画布尺寸
   useEffect(() => {
@@ -125,15 +130,34 @@ const OptimizePage: React.FC = () => {
       if (response.success) {
         setTilePresets(response.data.tiles);
       } else {
-        message.error('获取预设参数失败');
+        console.error('获取预设失败:', response.error);
       }
     } catch (error) {
-      message.error('网络错误：无法获取预设参数');
+      console.error('获取预设时发生错误:', error);
+    }
+  };
+
+  // --- 获取几何引擎信息 ---
+  const fetchGeometryEngine = async () => {
+    try {
+      setEngineLoading(true);
+      const response = await getGeometryEngine();
+      if (response.success && response.data) {
+        setGeometryEngine(response.data);
+        setSelectedEngine(response.data.current_engine);
+      } else {
+        console.error('获取几何引擎信息失败:', response.error);
+      }
+    } catch (error) {
+      console.error('获取几何引擎信息时发生错误:', error);
+    } finally {
+      setEngineLoading(false);
     }
   };
 
   useEffect(() => {
     fetchPresets();
+    fetchGeometryEngine();
   }, []);
 
   // 页面加载时自动加载store中的多边形数据
@@ -229,6 +253,15 @@ const OptimizePage: React.FC = () => {
         ...values,
         max_iterations: values.method === 'genetic' ? 50 : 100,
       };
+
+      // 如果用户选择的引擎不是默认引擎，则通过 custom_params 传递
+      if (geometryEngine && selectedEngine !== geometryEngine.current_engine) {
+        if (!requestData.custom_params) {
+          requestData.custom_params = {};
+        }
+        requestData.custom_params.clip_engine = selectedEngine;
+        console.log(`[Frontend] Overriding clip_engine to: ${selectedEngine}`);
+      }
       
       // 添加优化等级预设或自定义参数
       if (values.optimization_preset === 'custom') {
@@ -414,6 +447,37 @@ const OptimizePage: React.FC = () => {
 
           {/* 参数设置 */}
           <Col xs={24} lg={8}>
+            {/* 几何引擎信息显示 */}
+            <Card 
+              title="几何引擎" 
+              size="small" 
+              style={{ marginBottom: 8 }}
+            >
+              {engineLoading ? (
+                <Text type="secondary">加载中...</Text>
+              ) : geometryEngine ? (
+                <Radio.Group
+                  onChange={(e) => setSelectedEngine(e.target.value)}
+                  value={selectedEngine}
+                >
+                  <Space direction="vertical">
+                    {Object.keys(geometryEngine.engine_descriptions)
+                      .filter(key => ['pythonocc', 'pyclipper', 'shapely'].includes(key)) // 只显示三个核心引擎
+                      .map(engineKey => (
+                        <Radio key={engineKey} value={engineKey}>
+                          {geometryEngine.engine_descriptions[engineKey] || engineKey}
+                          {engineKey === 'pythonocc' && <Tag color="blue">高精度</Tag>}
+                          {engineKey === 'pyclipper' && <Tag color="green">高性能</Tag>}
+                        </Radio>
+                      ))
+                    }
+                  </Space>
+                </Radio.Group>
+              ) : (
+                <Text type="secondary">无法获取引擎信息</Text>
+              )}
+            </Card>
+            
             <Card title="优化参数" style={{ marginBottom: 16 }}>
               <Form
                 form={form}

@@ -1,7 +1,7 @@
 import axios from 'axios';
 
 // 创建axios实例
-const api = axios.create({
+const apiService = axios.create({
   baseURL: '/api',
   timeout: 30000,
   headers: {
@@ -10,7 +10,7 @@ const api = axios.create({
 });
 
 // 请求拦截器
-api.interceptors.request.use(
+apiService.interceptors.request.use(
   (config) => {
     return config;
   },
@@ -20,7 +20,7 @@ api.interceptors.request.use(
 );
 
 // 响应拦截器
-api.interceptors.response.use(
+apiService.interceptors.response.use(
   (response) => {
     return response.data;
   },
@@ -268,9 +268,36 @@ export interface DeleteTaskResult {
   error?: string;
 }
 
+// 几何引擎相关类型定义
+export interface GeometryEngineInfo {
+  current_engine: string;
+  engine_availability: {
+    [key: string]: boolean;
+  };
+  engine_descriptions: {
+    [key: string]: string;
+  };
+}
+
+export interface GeometryEngineResult {
+  success: boolean;
+  data?: GeometryEngineInfo;
+  error?: string;
+}
+
 // API方法
+export const api = {
+  get: apiService.get,
+  post: apiService.post,
+  delete: apiService.delete,
+};
+
 export const healthCheck = async () => {
   return api.get('/health');
+};
+
+export const getGeometryEngine = async (): Promise<GeometryEngineResult> => {
+  return api.get('/geometry-engine');
 };
 
 export const startOptimization = async (request: OptimizationRequest): Promise<StartOptimizationResult> => {
@@ -317,7 +344,7 @@ export const validatePolygon = async (polygon: number[][]): Promise<ValidationRe
 
 export const exportResultAsDxf = async (resultItemId: number): Promise<Blob> => {
   // We expect a file blob in return, so we configure axios specifically for this request.
-  return api.post('/export/dxf',
+  return apiService.post('/export/dxf',
     { result_item_id: resultItemId },
     {
       responseType: 'blob',
@@ -371,4 +398,4 @@ export const deleteTask = async (taskId: string): Promise<DeleteTaskResult> => {
   return api.delete(`/task/${taskId}`);
 };
 
-export default api;
+export default apiService;

@@ -31,7 +31,7 @@ class OptimizationParams:
         }
         
         # 其他参数
-        self.clip_engine = 'naive'
+        self.clip_engine = 'pyclipper'
         self.max_workers = None  # None表示使用CPU核心数
         
     def get_total_combinations(self) -> int:

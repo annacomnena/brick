@@ -33,6 +33,7 @@
 - **随机搜索**: 高效的随机采样优化策略
 - **遗传算法**: 进化计算，适用于复杂约束条件
 - **多进程并行**: 充分利用多核CPU，提升计算效率
+- **GPU 加速**: (可选) 支持 NVIDIA GPU 加速，将计算速度提升数十倍
 
 ### 📊 多维度评估体系
 - **材料浪费率**: 最小化材料损耗，降低成本
@@ -67,6 +68,9 @@
 - **Node.js**: 16.0 或更高版本（Web界面）
 - **操作系统**: Windows（AutoCAD集成需要）
 - **内存**: 建议 4GB 以上
+- **GPU (可选)**:
+  - NVIDIA 显卡
+  - CUDA Toolkit 11.x
 
 ### 安装步骤
 
@@ -154,7 +158,7 @@ print(f"整砖比例: {result.best_metrics.full_tile_ratio:.1%}")
 - `--gap`: 砖缝间隙（毫米，默认：2）
 
 ### 优化参数
-- `--method`: 优化方法（grid/random/genetic，默认：grid）
+- `--method`: 优化方法（grid/random/genetic/grid_gpu/random_gpu，默认：grid）
 - `--preset`: 优化预设（快速/标准/精细/极致）
 - `--samples`: 随机搜索采样数量（默认：1000）
 - `--workers`: 并行工作进程数

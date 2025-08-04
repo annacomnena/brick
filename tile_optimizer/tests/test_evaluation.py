@@ -27,12 +27,16 @@ class MockTileLayout:
         self.polygon_area = polygon_area
         self.full_tiles = [t for t in self.tiles if t.is_full]
         self.cut_tiles = [t for t in self.tiles if not t.is_full]
-    
-    def get_tiles(self):
-        return self.tiles
-    
-    def get_polygon_area(self):
-        return self.polygon_area
+        self.total_area = sum(t.used_area for t in self.tiles)
+        self.cut_tiles_area = sum(t.used_area for t in self.cut_tiles)
+
+    def get_full_tile_count(self) -> int:
+        """获取完整砖块数量"""
+        return len(self.full_tiles)
+
+    def get_cut_tile_count(self) -> int:
+        """获取裁切砖块数量"""
+        return len(self.cut_tiles)
 
     def get_total_tiles(self):
         return len(self.tiles)
@@ -421,15 +425,22 @@ class TestRealLayoutEvaluation(unittest.TestCase):
         target_area = 10000.0
 
         # 2. 创建一个真实的 TileLayout 实例
-        layout = TileLayout()
+        layout = TileLayout(tile_width=tile_width, tile_height=tile_height)
 
         # 添加2块完整砖
-        layout.add_full_tile({'type': 'full', 'area': standard_tile_area})
-        layout.add_full_tile({'type': 'full', 'area': standard_tile_area})
+        layout.add_full_tile(centroid=(15, 30), angle=0)
+        layout.add_full_tile(centroid=(45, 30), angle=0)
 
         # 添加1块裁切砖 (使用了整砖面积的80%)
         cut_tile_area = standard_tile_area * 0.8
-        layout.add_cut_tile({'type': 'cut', 'area': cut_tile_area})
+        layout.add_cut_tile({
+            'type': 'cut',
+            'area': cut_tile_area,
+            'bounds': [(0,0), (10,0), (10,10), (0,10)], # Mock bounds
+            'centroid': (75, 30)
+        })
+        
+        layout.finalize()
 
         # 3. 调用评估函数
         weights = {

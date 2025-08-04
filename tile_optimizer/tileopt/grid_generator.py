@@ -7,11 +7,23 @@
 
 import numpy as np
 import math
-from typing import List, Dict, Tuple, Optional, Union, Generator
+import logging
+from typing import List, Dict, Tuple, Optional, Union, Generator, Callable
+from collections import deque
 from .geometry_utils import (
-    is_point_in_poly, polygon_bounds, create_rectangle_bounds, distance_point_to_point
+    is_point_in_poly,
+    polygon_bounds,
+    create_rectangle_bounds,
+    distance_point_to_point,
+    rotate_point,
+    rotate_polygon_around_center
 )
 from .direction_field import DirectionField, create_boundary_field
+from .geometry_adapter import get_geometry_adapter, OCCAdapter
+
+# Import the new scanline scheduler
+from .geom_occ.occ_scanline import scanline_fill_face_dual
+from .geom_occ.occ_utils import to_world_cs
 from shapely.geometry import Polygon as ShapelyPolygon
 
 class GridCell:
@@ -42,8 +54,7 @@ def generate_regular_grid(polygon: List[Tuple[float, float]],
                          tile_width: float, tile_height: float,
                          gap: float = 0.0,
                          offset_x: float = 0.0, offset_y: float = 0.0,
-                         angle: float = 0.0,
-                         target_shapely_polygon: Optional[ShapelyPolygon] = None) -> Generator[GridCell, None, None]:
+                         angle: float = 0.0) -> Generator[GridCell, None, None]:
     """
     生成规则矩形网格
     
@@ -101,13 +112,6 @@ def generate_regular_grid(polygon: List[Tuple[float, float]],
         # 计算多边形边界框
         min_x, min_y, max_x, max_y = polygon_bounds(polygon)
         
-        # 考虑旋转的扩展边界
-        if angle != 0:
-            # 精确计算旋转后的边界框
-            min_x, min_y, max_x, max_y = _calculate_rotated_bounds(
-                min_x, min_y, max_x, max_y, angle, tile_width, tile_height
-            )
-        
         # 网格步长
         step_x = tile_width + gap
         step_y = tile_height + gap
@@ -118,6 +122,10 @@ def generate_regular_grid(polygon: List[Tuple[float, float]],
         if step_y > 0:
             offset_y = offset_y % step_y
         
+        # 计算多边形中心，用于坐标旋转
+        center_x = sum(v[0] for v in polygon) / len(polygon)
+        center_y = sum(v[1] for v in polygon) / len(polygon)
+
         # 起始点
         start_x = min_x + offset_x
         start_y = min_y + offset_y
@@ -127,9 +135,8 @@ def generate_regular_grid(polygon: List[Tuple[float, float]],
     
     
     try:
-        # 如果没有提供预计算的Shapely对象，则在这里创建
-        if target_shapely_polygon is None:
-            target_shapely_polygon = ShapelyPolygon(polygon)
+        adapter = get_geometry_adapter('pythonocc')
+        target_occ_polygon = adapter.create_polygon(polygon)
 
         # 生成网格点
         y = start_y
@@ -143,11 +150,23 @@ def generate_regular_grid(polygon: List[Tuple[float, float]],
             
             while x <= max_x and col_count < max_cols:
                 try:
-                    # 创建网格单元
-                    cell = create_grid_cell(x, y, tile_width, tile_height, angle)
+                    # 计算当前网格中心点在世界坐标系中的位置
+                    if angle != 0.0:
+                        world_x, world_y = rotate_point((x, y), (center_x, center_y), angle)
+                    else:
+                        world_x, world_y = x, y
+
+                    # 创建网格单元（其自身形状已通过 angle 参数旋转）
+                    cell = create_grid_cell(world_x, world_y, tile_width, tile_height, angle)
                     
-                    # 检查网格单元是否与多边形相交
-                    if cell_intersects_polygon(cell, polygon, target_shapely_polygon):
+                    # 使用适配器检查网格单元是否与多边形相交
+                    cell_occ_object = adapter.create_rectangle(
+                        center=cell.centroid,
+                        width=cell.width,
+                        height=cell.height,
+                        angle=cell.angle
+                    )
+                    if adapter.intersects(cell_occ_object, target_occ_polygon):
                         yield cell
                         
                 except Exception as cell_error:
@@ -162,10 +181,118 @@ def generate_regular_grid(polygon: List[Tuple[float, float]],
             
     except Exception as e:
         raise RuntimeError(f"网格生成过程中发生错误: {e}")
-    
 
 
-def create_grid_cell(center_x: float, center_y: float, 
+def generate_regular_grid_for_shapely_pyclipper(polygon: List[Tuple[float, float]],
+                                                 tile_width: float, tile_height: float,
+                                                 gap: float = 0.0,
+                                                 offset_x: float = 0.0, offset_y: float = 0.0,
+                                                 angle: float = 0.0) -> Generator[GridCell, None, None]:
+    """
+    生成规则矩形网格 (Shapely/Pyclipper 版本) - V3 修复旋转BUG
+
+    采用"反向旋转"策略，将求交问题转换为轴对齐问题，以正确处理旋转。
+    此版本将所有旋转逻辑内聚到函数内部，不再依赖调用者。
+    """
+    # --- 1. 输入校验 ---
+    if not isinstance(polygon, list) or len(polygon) < 3:
+        raise ValueError("多边形至少需要3个顶点")
+    # (其他校验保持不变) ...
+
+    # --- 2. 计算旋转中心和反向旋转后的多边形 ---
+    try:
+        # 2.1. 计算原始多边形的质心，作为唯一的旋转中心
+        original_polygon_obj = ShapelyPolygon(polygon)
+        centroid = original_polygon_obj.centroid
+        rotation_center = (centroid.x, centroid.y)
+
+        # 2.2. 如果有旋转角度，则将原始多边形进行“反向旋转”，得到一个用于生成轴对齐网格的多边形
+        if angle != 0.0:
+            polygon_for_grid_coords = rotate_polygon_around_center(polygon, -angle)
+            polygon_for_grid = ShapelyPolygon(polygon_for_grid_coords)
+        else:
+            polygon_for_grid_coords = polygon
+            polygon_for_grid = original_polygon_obj
+
+        # 2.3. 在“反向旋转”后的坐标系中计算边界框
+        min_x, min_y, max_x, max_y = polygon_for_grid.bounds
+
+        # 网格步长
+        step_x = tile_width + gap
+        step_y = tile_height + gap
+
+        # --- V4 FIX: 扩大迭代范围并修正起点计算逻辑 ---
+        # 为了捕捉到所有可能与边界相交的砖块，我们需要在一个比多边形
+        # 边界框更大的范围内生成网格点。
+        iter_min_x = min_x - tile_width
+        iter_max_x = max_x + tile_width
+        iter_min_y = min_y - tile_height
+        iter_max_y = max_y + tile_height
+
+        # 修正偏移量，使其成为网格的“相位”，独立于多边形位置
+        phase_x = offset_x % step_x if step_x > 0 else 0
+        phase_y = offset_y % step_y if step_y > 0 else 0
+
+        # 计算循环的真实起点。这需要找到第一个大于等于迭代起点的网格线。
+        # n_start * step_x + phase_x >= iter_min_x
+        # n_start >= (iter_min_x - phase_x) / step_x
+        if step_x > 0:
+            n_start_x = math.floor((iter_min_x - phase_x) / step_x)
+            start_x = phase_x + n_start_x * step_x
+        else:
+            start_x = iter_min_x
+
+        if step_y > 0:
+            n_start_y = math.floor((iter_min_y - phase_y) / step_y)
+            start_y = phase_y + n_start_y * step_y
+        else:
+            start_y = iter_min_y
+
+    except Exception as e:
+        raise RuntimeError(f"网格边界计算失败: {e}")
+
+    # --- 3. 生成轴对齐网格并测试 ---
+    try:
+        y = start_y
+        while y <= iter_max_y:
+            x = start_x
+            while x <= iter_max_x:
+                try:
+                    # 在轴对齐空间中创建砖块
+                    cell_bounds_aligned = create_rectangle_bounds(x, y, tile_width, tile_height, 0.0)
+                    cell_polygon_aligned = ShapelyPolygon(cell_bounds_aligned)
+
+                    # 在轴对齐空间中进行高效的相交测试
+                    if polygon_for_grid.intersects(cell_polygon_aligned):
+                        
+                        # 将轴对齐坐标系中的点 (x, y) 旋转回原始世界坐标系
+                        # 使用步骤 2.1 中计算的原始质心作为旋转中心
+                        if angle != 0.0:
+                            world_cx, world_cy = rotate_point((x, y), rotation_center, angle)
+                        else:
+                            world_cx, world_cy = x, y
+
+                        # 使用世界坐标和原始角度创建最终的 GridCell
+                        final_cell = create_grid_cell(
+                            center_x=world_cx,
+                            center_y=world_cy,
+                            width=tile_width,
+                            height=tile_height,
+                            angle=angle
+                        )
+                        yield final_cell
+
+                except Exception as cell_error:
+                    logging.warning(f"网格单元创建失败 ({x}, {y}): {cell_error}")
+
+                x += step_x
+            y += step_y
+
+    except Exception as e:
+        raise RuntimeError(f"网格生成过程中发生错误: {e}")
+
+
+def create_grid_cell(center_x: float, center_y: float,
                     width: float, height: float, angle: float = 0.0) -> GridCell:
     """
     创建单个网格单元
@@ -190,353 +317,75 @@ def create_grid_cell(center_x: float, center_y: float,
     )
 
 
-def cell_intersects_polygon(cell: GridCell, target_polygon: List[Tuple[float, float]],
-                            target_shapely_polygon: Optional[ShapelyPolygon] = None) -> bool:
+def generate_grid_from_polygons_occ(
+    outer_polygon: List[Tuple[float, float]],
+    inner_polygons: Optional[List[List[Tuple[float, float]]]] = None,
+    spec: object = None,  # Using object as a placeholder for the real GridSpec class
+    progress_callback: Optional[Callable] = None
+) -> Generator[GridCell, None, None]:
+    log = logging.getLogger(__name__)
+    log.debug(f"Generating grid for outer_polygon: {outer_polygon}")
+    if inner_polygons:
+        log.debug(f"with inner_polygons: {inner_polygons}")
     """
-    使用Shapely检查网格单元是否与多边形相交，更精确。
-    
-    Args:
-        cell: 网格单元
-        target_polygon: 目标多边形顶点列表 (用于旧的is_point_in_poly)
-        target_shapely_polygon: 预先创建的Shapely多边形对象（为了性能）
-    
-    Returns:
-        True表示相交
-    """
-    # 为了性能，调用者应该预先创建Shapely多边形
-    if target_shapely_polygon is None:
-        target_shapely_polygon = ShapelyPolygon(target_polygon)
+    Generates a grid of cells based on an outer polygon and optional inner polygons (holes)
+    using the robust OCC-based dual-engine scanline algorithm.
 
-    # 创建网格单元的Shapely多边形
-    cell_polygon = ShapelyPolygon(cell.bounds)
-    
-    # 使用Shapely进行精确的相交判断
-    return cell_polygon.intersects(target_shapely_polygon)
+    This is the new primary entry point for grid generation.
 
+    :param outer_polygon: A list of (x, y) tuples defining the outer boundary.
+    :param inner_polygons: A list of lists of (x, y) tuples, each defining a hole.
+    :param spec: A GridSpec object containing all parameters for grid generation.
+    :return: A generator yielding GridCell objects.
+    """
+    adapter = OCCAdapter()
 
-def generate_adaptive_grid(polygon: List[Tuple[float, float]],
-                          tile_width: float,
-                          tile_height: float,
-                          direction_field: Optional[DirectionField] = None) -> Generator[GridCell, None, None]:
-    """
-    生成自适应网格
-    
-    Args:
-        polygon: 多边形顶点列表
-        tile_width, tile_height: 基础网格尺寸
-        direction_field: 方向场对象，用于控制网格方向和密度
-    
-    Returns:
-        网格单元列表
-    
-    Raises:
-        ValueError: 当输入参数无效时
-        RuntimeError: 当网格生成失败时
-    """
-    # 输入校验
-    if not isinstance(polygon, list) or len(polygon) < 3:
-        raise ValueError("多边形至少需要3个顶点")
-    
-    # 校验多边形顶点
-    for i, vertex in enumerate(polygon):
-        if not isinstance(vertex, (tuple, list)) or len(vertex) != 2:
-            raise ValueError(f"顶点{i}必须为包含2个元素的元组或列表")
-        try:
-            x, y = float(vertex[0]), float(vertex[1])
-            if not (math.isfinite(x) and math.isfinite(y)):
-                raise ValueError(f"顶点{i}坐标必须为有效的数值")
-        except (TypeError, ValueError) as e:
-            raise ValueError(f"顶点{i}坐标无效: {e}")
-    
-    # 校验网格参数
+    # 1. Convert input polygons to OCC wires
     try:
-        tile_width = float(tile_width)
-        tile_height = float(tile_height)
-        
-        if tile_width <= 0 or tile_height <= 0:
-            raise ValueError("网格单元尺寸必须为正数")
-        
-        if not (math.isfinite(tile_width) and math.isfinite(tile_height)):
-            raise ValueError("网格尺寸必须为有效的数值")
-            
-    except (TypeError, ValueError) as e:
-        raise ValueError(f"网格参数无效: {e}")
-    
-    try:
-        # 如果没有密度场，使用规则网格
-        if direction_field is None:
-            # Since generate_regular_grid is now a generator, we can yield from it.
-            yield from generate_regular_grid(polygon, tile_width, tile_height)
-            return
-        
-        # 计算多边形边界框
-        min_x, min_y, max_x, max_y = polygon_bounds(polygon)
-        
-        # 如果没有提供方向场，创建默认的边界方向场
-        if direction_field is None:
-            direction_field = create_boundary_field(polygon, smoothing_factor=1.0, cache_resolution=30)
-        
-        # 基础采样步长
-        base_step = min(tile_width, tile_height) * 0.6
-        
-        
-        # 生成自适应网格
-        y = min_y
-        row_count = 0
-        
-        while y <= max_y and row_count < 1000:  # 防止无限循环
-            x = min_x
-            col_count = 0
-            
-            while x <= max_x and col_count < 1000:  # 防止无限循环
-                # 检查点是否在多边形内
-                if is_point_in_poly(x, y, polygon):
-                    try:
-                        # 根据方向场获取密度和方向
-                        density = direction_field.get_density(x, y)
-                        direction = direction_field.get_direction(x, y)
-                        
-                        # 根据密度调整网格单元尺寸
-                        density_factor = max(0.5, min(1.5, density))  # 限制密度因子范围
-                        current_width = tile_width * density_factor
-                        current_height = tile_height * density_factor
-                        
-                        # 创建带方向的网格单元
-                        cell = create_grid_cell(x, y, current_width, current_height, direction)
-                        
-                        # 验证单元是否与多边形相交
-                        if cell_intersects_polygon(cell, polygon):
-                            yield cell
-                            
-                    except Exception as cell_error:
-                        print(f"警告: 自适应网格单元创建失败 ({x}, {y}): {cell_error}")
-                
-                # 根据密度调整采样步长
-                try:
-                    local_density = direction_field.get_density(x, y)
-                    # 密度高的地方采样更密集
-                    adaptive_step = base_step / max(0.5, local_density)
-                    x += adaptive_step
-                except:
-                    x += base_step
-                    
-                col_count += 1
-                
-            y += base_step
-            row_count += 1
-            
+        outer_wire = adapter.create_wire(outer_polygon)
+        inner_wires = [adapter.create_wire(p) for p in inner_polygons] if inner_polygons else []
     except Exception as e:
-        raise RuntimeError(f"自适应网格生成过程中发生错误: {e}")
-    
+        log.error(f"Failed to create OCC wires from input polygons. Outer: {outer_polygon}, Inner: {inner_polygons}", exc_info=True)
+        raise ValueError(f"Failed to create OCC wires from input polygons: {e}")
 
+    # 2. Build the final OCC face with holes
+    try:
+        target_face = adapter.create_face(outer_wire, inner_wires)
+    except Exception as e:
+        log.error(f"Failed to build OCC face from wires. Outer: {outer_polygon}, Inner: {inner_polygons}", exc_info=True)
+        raise RuntimeError(f"Failed to build OCC face from wires: {e}")
 
-def optimize_grid_layout(grid_cells: List[GridCell],
-                        polygon: List[Tuple[float, float]]) -> List[GridCell]:
-    """
-    优化网格布局，减少重叠和间隙
-    
-    Args:
-        grid_cells: 初始网格单元列表
-        polygon: 目标多边形
-    
-    Returns:
-        优化后的网格单元列表
-    
-    Raises:
-        ValueError: 当输入参数无效时
-    """
-    # 输入校验
-    if not isinstance(grid_cells, list):
-        raise ValueError("网格单元必须为列表")
-    
-    if not polygon or len(polygon) < 3:
-        raise ValueError("多边形至少需要3个顶点")
-    
-    if not grid_cells:
-        return []
-    
-    print(f"[GRID_OPT] 开始优化 {len(grid_cells)} 个网格单元")
-    
-    # 第1步：检测和移除重叠单元
-    optimized_cells = _remove_overlapping_cells(grid_cells)
-    print(f"[GRID_OPT] 移除重叠后剩余 {len(optimized_cells)} 个单元")
-    
-    # 第2步：调整位置优化覆盖
-    optimized_cells = _adjust_cell_positions(optimized_cells, polygon)
-    print(f"[GRID_OPT] 位置调整后有 {len(optimized_cells)} 个单元")
-    
-    # 第3步：填充间隙（可选）
-    if len(optimized_cells) > 0:
-        filled_cells = _fill_gaps(optimized_cells, polygon)
-        print(f"[GRID_OPT] 间隙填充后有 {len(filled_cells)} 个单元")
-        optimized_cells = filled_cells
-    
-    print(f"[GRID_OPT] 优化完成，最终 {len(optimized_cells)} 个单元")
-    return optimized_cells
+    # 3. Call the dual-engine scanline filler
+    # The spec object is passed directly as it contains all necessary parameters.
+    grid_indices_generator = scanline_fill_face_dual(target_face, spec, progress_callback=progress_callback)
 
+    # 4. Convert grid indices back to GridCell objects
+    # This requires a function to convert (i, j) indices to world coordinates,
+    # which should be part of the GridSpec or a utility function.
+    
+    trsf = to_world_cs(spec)
 
-def _calculate_rotated_bounds(min_x: float, min_y: float, max_x: float, max_y: float, 
-                             angle: float, tile_width: float, tile_height: float) -> Tuple[float, float, float, float]:
-    """
-    精确计算旋转后的边界框
-    
-    Args:
-        min_x, min_y, max_x, max_y: 原始边界框
-        angle: 旋转角度（弧度）
-        tile_width, tile_height: 砖块尺寸（用于额外边距）
-    
-    Returns:
-        旋转后的边界框 (min_x, min_y, max_x, max_y)
-    """
-    # 计算原始边界框的四个角点
-    corners = [
-        (min_x, min_y),  # 左下
-        (max_x, min_y),  # 右下
-        (max_x, max_y),  # 右上
-        (min_x, max_y)   # 左上
-    ]
-    
-    # 计算旋转中心（边界框中心）
-    center_x = (min_x + max_x) / 2
-    center_y = (min_y + max_y) / 2
-    
-    # 旋转每个角点
-    cos_a = math.cos(angle)
-    sin_a = math.sin(angle)
-    
-    rotated_corners = []
-    for x, y in corners:
-        # 平移到原点
-        dx = x - center_x
-        dy = y - center_y
+    for i, j in grid_indices_generator:
+        # Calculate center point in grid coordinate system
+        cx_grid = (i + 0.5) * spec.cell_w + spec.offset_x
+        cy_grid = (j + 0.5) * spec.cell_h + spec.offset_y
         
-        # 旋转
-        new_x = dx * cos_a - dy * sin_a
-        new_y = dx * sin_a + dy * cos_a
-        
-        # 平移回去
-        rotated_corners.append((new_x + center_x, new_y + center_y))
-    
-    # 计算旋转后的边界框
-    rotated_xs = [corner[0] for corner in rotated_corners]
-    rotated_ys = [corner[1] for corner in rotated_corners]
-    
-    new_min_x = min(rotated_xs)
-    new_max_x = max(rotated_xs)
-    new_min_y = min(rotated_ys)
-    new_max_y = max(rotated_ys)
-    
-    # 添加额外边距以确保完全覆盖（考虑砖块尺寸）
-    margin = max(tile_width, tile_height) * 0.5
-    
-    return (
-        new_min_x - margin,
-        new_min_y - margin,
-        new_max_x + margin,
-        new_max_y + margin
-    )
+        # Transform center point to world coordinate system
+        pnt_grid = adapter.create_point(cx_grid, cy_grid)
+        pnt_world = adapter.transform_point(pnt_grid, trsf)
+        cx_world, cy_world, _ = adapter.get_point_coordinates(pnt_world)
 
-
-def _remove_overlapping_cells(grid_cells: List[GridCell]) -> List[GridCell]:
-    """
-    移除重叠的网格单元
-    
-    Args:
-        grid_cells: 网格单元列表
-    
-    Returns:
-        移除重叠后的网格单元列表
-    """
-    if not grid_cells:
-        return []
-    
-    # 简化策略：按中心点距离检测重叠
-    non_overlapping = []
-    overlap_threshold = 10.0  # 最小距离阈值
-    
-    for cell in grid_cells:
-        is_overlapping = False
-        cx, cy = cell.centroid
-        
-        for existing_cell in non_overlapping:
-            ex, ey = existing_cell.centroid
-            distance = distance_point_to_point((cx, cy), (ex, ey))
-            
-            if distance < overlap_threshold:
-                is_overlapping = True
-                break
-        
-        if not is_overlapping:
-            non_overlapping.append(cell)
-    
-    return non_overlapping
-
-
-def _adjust_cell_positions(grid_cells: List[GridCell], polygon: List[Tuple[float, float]]) -> List[GridCell]:
-    """
-    调整网格单元位置优化覆盖
-    
-    Args:
-        grid_cells: 网格单元列表
-        polygon: 目标多边形
-    
-    Returns:
-        调整后的网格单元列表
-    """
-    # 简化实现：保持原有位置，但检查是否仍在多边形内
-    adjusted_cells = []
-    
-    for cell in grid_cells:
-        cx, cy = cell.centroid
-        
-        # 检查中心点是否在多边形内
-        if is_point_in_poly(cx, cy, polygon):
-            adjusted_cells.append(cell)
-        else:
-            # 尝试微调位置（简化版本）
-            adjustment_offsets = [
-                (5, 0), (-5, 0), (0, 5), (0, -5),
-                (3, 3), (-3, 3), (3, -3), (-3, -3)
-            ]
-            
-            adjusted = False
-            for dx, dy in adjustment_offsets:
-                new_cx, new_cy = cx + dx, cy + dy
-                if is_point_in_poly(new_cx, new_cy, polygon):
-                    # 创建调整后的单元
-                    new_bounds = create_rectangle_bounds(new_cx, new_cy, cell.width, cell.height, cell.angle)
-                    adjusted_cell = GridCell(
-                        centroid=(new_cx, new_cy),
-                        bounds=new_bounds,
-                        width=cell.width,
-                        height=cell.height,
-                        angle=cell.angle
-                    )
-                    adjusted_cells.append(adjusted_cell)
-                    adjusted = True
-                    break
-            
-            # 如果无法调整，则丢弃该单元
-            if not adjusted:
-                continue
-    
-    return adjusted_cells
-
-
-def _fill_gaps(grid_cells: List[GridCell], polygon: List[Tuple[float, float]]) -> List[GridCell]:
-    """
-    填充网格间隙
-    
-    Args:
-        grid_cells: 现有网格单元列表
-        polygon: 目标多边形
-    
-    Returns:
-        填充后的网格单元列表
-    """
-    if not grid_cells:
-        return []
-    
-    # 简化实现：不进行间隙填充，直接返回原列表
-    # 在实际应用中，可以实现更复杂的间隙检测和填充算法
-    return grid_cells
+        # 由于在坐标变换阶段已经包含了旋转信息，此处若再将
+        # `spec.angle` 传入 `create_grid_cell` 将导致边界再被旋转一次。
+        # 为避免“双重旋转”，此处仅使用 0 作为 bounds 计算的角度，
+        # 然后再单独记录原始角度。
+        cell = create_grid_cell(
+            center_x=cx_world,
+            center_y=cy_world,
+            width=spec.cell_w,
+            height=spec.cell_h,
+            angle=0.0  # 避免重复旋转
+        )
+        # 持续保留网格方向信息，供后续算法/渲染使用
+        cell.angle = spec.angle
+        yield cell

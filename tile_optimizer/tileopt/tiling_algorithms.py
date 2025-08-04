@@ -9,14 +9,19 @@
 
 import numpy as np
 import math
-from typing import List, Dict, Tuple, Optional, Union
+import logging
+from typing import List, Dict, Tuple, Optional, Union, Callable
 from .geometry_utils import (
-    is_point_in_poly, polygon_area, segment_intersection, 
-    polygon_bounds, distance_point_to_line, create_rectangle_bounds
+    rotate_point, rotate_polygon, is_point_in_poly, polygon_area,
+    polygon_bounds, create_rectangle_bounds
 )
-from .grid_generator import GridCell, generate_regular_grid
+from .grid_generator import generate_regular_grid, GridCell, generate_grid_from_polygons_occ, generate_regular_grid_for_shapely_pyclipper
+from .geometry_adapter import get_geometry_adapter
 from shapely.geometry import Polygon as ShapelyPolygon
+from .geometry_adapter import get_geometry_adapter, GeometryObject
+import pyclipper
 
+logger = logging.getLogger(__name__)
 
 class TileLayout:
     """砖块布局结果类 (V2 - 内存优化)"""
@@ -27,7 +32,8 @@ class TileLayout:
         self._full_tiles_buffer = []
         self.np_full_tiles = np.empty((0, 3), dtype=np.float32) # (centroid_x, centroid_y, angle)
         
-        # V3优化: 不再存储裁切砖块列表，只存储统计数据
+        # V3.1 优化: 存储裁切砖块用于渲染，但评估时使用统计数据
+        self.cut_tiles = []       # 用于渲染和导出
         self.cut_tiles_area = 0.0 # 裁切砖块总面积
         self.total_area = 0.0     # 总面积
         self.waste_area = 0.0     # 浪费面积
@@ -45,8 +51,9 @@ class TileLayout:
 
     def add_cut_tile(self, tile: Dict):
         """
-        V3优化: 添加裁切砖块时，只更新统计数据，不存储对象本身。
+        V3.1优化: 添加裁切砖块时，存储对象并更新统计数据。
         """
+        self.cut_tiles.append(tile)
         self.cut_tiles_area += tile.get('area', 0.0)
         self.complexity += 1
 
@@ -109,9 +116,8 @@ class TileLayout:
         """生成包含所有砖块详细几何信息的完整字典（用于渲染和导出）"""
         full_tiles_list = [self.get_full_tile_at(i) for i in range(self.get_full_tile_count())]
         
-        # V3优化: 由于不再存储裁切砖块的几何信息，这里返回一个空列表。
-        # 这是为了在处理极大面积时保持内存稳定的必要权衡。
-        cut_tiles_list = []
+        # V3.1: 返回存储的裁切砖块列表
+        cut_tiles_list = self.cut_tiles
 
         return {
             'full_tiles': full_tiles_list,
@@ -124,7 +130,9 @@ def simulate_layout(polygon: List[Tuple[float, float]],
                    params: Dict,
                    shapely_polygon: Optional[ShapelyPolygon] = None,
                    origin: Tuple[float, float] = (0.0, 0.0),
-                   angle_wcs: float = 0.0) -> TileLayout:
+                   angle_wcs: float = 0.0,
+                   progress_callback: Optional[Callable] = None,
+                   stop_event: Optional[Callable] = None) -> TileLayout:
     """
     基于网格的砖块布局模拟
     
@@ -145,32 +153,120 @@ def simulate_layout(polygon: List[Tuple[float, float]],
     offset_x = params.get('offset_x', 0)
     offset_y = params.get('offset_y', 0)
     angle = params.get('angle', 0)
-    clip_engine = params.get('clip_engine', 'naive')
+    # 优先使用高精度的pythonocc引擎，如果不可用或失败，内部会自动回退到precise或shapely
+    clip_engine = params.get('clip_engine', 'pythonocc')
 
     # 如果没有提供预计算的Shapely对象，则创建一个
     if shapely_polygon is None:
         shapely_polygon = ShapelyPolygon(polygon)
-    
-    # 生成网格
-    grid_cells_generator = generate_regular_grid(
-        polygon, tile_width, tile_height, gap, offset_x, offset_y, angle,
-        target_shapely_polygon=shapely_polygon
-    )
+
+    # --- Stage 1: Grid Generation (Dual-Engine Dispatch) ---
+    logger.info(f"Simulating layout with clip_engine: '{clip_engine}'")
+
+    if clip_engine == 'pythonocc':
+        # --- High-Precision Path (OCC) ---
+        logger.debug("Using high-precision OCC scanline generator.")
+        # Create a mock GridSpec object to pass to the new generator
+        from unittest.mock import Mock
+        spec = Mock()
+        spec.cell_w = tile_width
+        spec.cell_h = tile_height
+        spec.gap = gap
+        spec.offset_x = offset_x
+        spec.offset_y = offset_y
+        spec.angle = angle
+        spec.strict_full_cell = False # Assuming default behavior
+
+        # Define a wrapper for the progress callback to inject the stage
+        def scanline_progress_callback(completed, total):
+            if stop_event and stop_event.is_set():
+                from tileopt.optimizer import TaskCancelledError
+                raise TaskCancelledError("Cancellation detected during grid generation.")
+            if progress_callback:
+                progress_callback({
+                    'stage': 'scanline',
+                    'completed': completed,
+                    'total': total
+                })
+
+        grid_cells_generator = generate_grid_from_polygons_occ(
+            outer_polygon=polygon,
+            inner_polygons=[], # Assuming no holes for now in this context
+            spec=spec,
+            progress_callback=scanline_progress_callback # Pass the wrapped callback down
+        )
+    else:
+        # --- High-Performance Path (Shapely/Pyclipper) ---
+        logger.debug("Using high-performance Shapely/Pyclipper grid generator.")
+        # Note: This path does not currently support progress reporting for grid generation.
+        grid_cells_generator = generate_regular_grid_for_shapely_pyclipper(
+            polygon=polygon,
+            tile_width=tile_width,
+            tile_height=tile_height,
+            gap=gap,
+            offset_x=offset_x,
+            offset_y=offset_y,
+            angle=angle
+        )
     
     layout = TileLayout(origin=origin, angle=angle_wcs,
                         tile_width=tile_width, tile_height=tile_height)
     
-    # 处理每个网格单元
+    # --- Intermediate step: Classify cells & Prepare for Clipping (Memory Optimized) ---
+    edge_cells_to_clip = []
+    # 直接遍历生成器，避免一次性加载所有单元到内存
     for cell in grid_cells_generator:
-        # 检查是否为完整砖块
-        if is_cell_fully_inside(cell, polygon):
-            # 添加完整砖块的核心信息
+        # 检查任务是否被取消
+        if stop_event and stop_event.is_set():
+            from tileopt.optimizer import TaskCancelledError
+            raise TaskCancelledError("Cancellation detected during cell classification.")
+            
+        # 优化：将预先计算的Shapely多边形传递给检查函数
+        if is_cell_fully_inside(cell, shapely_polygon):
             layout.add_full_tile(cell.centroid, cell.angle)
         else:
-            # 边缘砖块，需要裁切
-            cut_tile = clip_edge_tile(cell, polygon, engine=clip_engine)
-            if cut_tile and cut_tile.get('area', 0) > 0:
-                layout.add_cut_tile(cut_tile)
+            edge_cells_to_clip.append(cell)
+
+    # --- Stage 2: Edge Clipping ---
+    # 1. 获取 pythonocc 适配器
+    adapter = get_geometry_adapter('pythonocc')
+    # 2. 提前创建一次目标多边形的 OpenCascade 几何对象
+    #    这个 polygon_geom_occ 对象可以在循环中被复用
+    polygon_geom_occ = adapter.create_polygon(polygon)
+
+    total_clipping_tasks = len(edge_cells_to_clip)
+    for i, cell in enumerate(edge_cells_to_clip):
+        if stop_event and stop_event.is_set():
+            from tileopt.optimizer import TaskCancelledError
+            raise TaskCancelledError("Cancellation detected during clipping.")
+        # Report clipping progress
+        if progress_callback:
+            progress_callback({
+                'stage': 'clipping',
+                'completed': i,
+                'total': total_clipping_tasks
+            })
+            
+        # 3. 将预先创建的几何对象传入裁切函数
+        cut_tile = clip_edge_tile(
+            cell,
+            polygon,
+            engine=clip_engine,
+            target_shapely_polygon=shapely_polygon,
+            target_occ_geom=polygon_geom_occ # 新增参数
+        )
+        
+        # Add valid cut tiles to the layout
+        if cut_tile and cut_tile.get('area', 0) > 1e-6:
+            layout.add_cut_tile(cut_tile)
+
+    # Final progress update for clipping stage
+    if progress_callback:
+        progress_callback({
+            'stage': 'clipping',
+            'completed': total_clipping_tasks,
+            'total': total_clipping_tasks
+        })
     
     # 结束时，将缓冲区转换为NumPy数组
     layout.finalize()
@@ -182,123 +278,93 @@ def simulate_layout(polygon: List[Tuple[float, float]],
     return layout
 
 
-def is_cell_fully_inside(cell: GridCell, polygon: List[Tuple[float, float]]) -> bool:
+def is_cell_fully_inside(cell: GridCell, target_polygon: ShapelyPolygon) -> bool:
     """
-    检查网格单元是否完全在多边形内部
+    检查网格单元是否完全在多边形内部 (性能优化版)
     
     Args:
         cell: 网格单元
-        polygon: 多边形顶点列表
+        target_polygon: 预计算的、代表目标区域的Shapely多边形对象
     
     Returns:
         True表示完全在内部
     """
-    # 检查所有角点是否都在多边形内
-    for px, py in cell.bounds:
-        if not is_point_in_poly(px, py, polygon):
-            return False
-    return True
+    try:
+        # 创建砖块的几何对象
+        cell_polygon = ShapelyPolygon(cell.bounds)
+        
+        # 使用Shapely的contains方法进行精确判断
+        # contains比within稍快，因为我们确定cell_polygon不会包含target_polygon
+        return target_polygon.contains(cell_polygon)
+        
+    except Exception:
+        # 如果Shapely方法失败，回退到原始的点检查方法
+        # 从预计算的Shapely对象中获取顶点列表
+        polygon_points = list(target_polygon.exterior.coords)
+        for px, py in cell.bounds:
+            if not is_point_in_poly(px, py, polygon_points):
+                return False
+        return True
 
 
-def clip_edge_tile(cell: GridCell, polygon: List[Tuple[float, float]], 
-                   engine: str = 'naive') -> Optional[Dict]:
+def clip_edge_tile(cell: GridCell, polygon: List[Tuple[float, float]],
+                   engine: str = 'pythonocc',
+                   target_shapely_polygon: Optional[ShapelyPolygon] = None,
+                   target_occ_geom: Optional[GeometryObject] = None) -> Optional[Dict]: # 新增参数
     """
     裁切边缘砖块
     
     Args:
         cell: 网格单元
         polygon: 多边形顶点列表
-        engine: 裁切引擎 ('shapely', 'naive', 'clipperd')
+        engine: 裁切引擎 ('pythonocc', 'shapely', 'pyclipper')
+        target_shapely_polygon: (可选) 预计算的Shapely多边形对象
+        target_occ_geom: (可选) 预计算的OCC几何对象
     
     Returns:
         裁切后的砖块信息，如果面积太小则返回None
     """
-    if engine == 'shapely':
-        return clip_with_shapely(cell, polygon)
-    elif engine == 'clipperd':
-        return clip_with_clipperd(cell, polygon)
+    if engine == 'pythonocc':
+        # 将预计算的对象传递下去
+        return clip_with_pythonocc(cell, polygon, target_occ_geom)
+
+    elif engine == 'shapely':
+        return clip_with_shapely(cell, polygon, target_shapely_polygon)
+    elif engine == 'pyclipper':
+        return clip_with_pyclipper(cell, polygon, target_shapely_polygon)
     else:
-        return clip_naive(cell, polygon)
+        return None  # 未知的引擎，不进行任何操作
 
 
-def clip_naive(cell: GridCell, polygon: List[Tuple[float, float]]) -> Optional[Dict]:
+def clip_naive(*args, **kwargs):
+    """Deprecated: naive clipping removed. Always returns None."""
+    return None
+
+
+def _convex_hull(points: List[Tuple[float, float]]) -> List[Tuple[float, float]]:
     """
-    简单的裁切算法（基于点采样）
-    
-    Args:
-        cell: 网格单元
-        polygon: 多边形顶点列表
-    
-    Returns:
-        裁切结果
+    使用Graham扫描法计算点集的凸包。
+    返回凸包的顶点列表。
     """
-    # 在砖块内部采样点
-    sample_points = []
-    inside_points = []
+    def cross_product(p1, p2, p3):
+        return (p2[0] - p1[0]) * (p3[1] - p1[1]) - (p2[1] - p1[1]) * (p3[0] - p1[0])
+
+    if len(points) <= 2:
+        return points
+
+    # 找到Y坐标最小的点作为起始点
+    start_point = min(points, key=lambda p: (p[1], p[0]))
     
-    # 获取砖块边界
-    min_x = min(p[0] for p in cell.bounds)
-    max_x = max(p[0] for p in cell.bounds)
-    min_y = min(p[1] for p in cell.bounds)
-    max_y = max(p[1] for p in cell.bounds)
-    
-    # 采样密度
-    samples_per_side = 10
-    dx = (max_x - min_x) / samples_per_side
-    dy = (max_y - min_y) / samples_per_side
-    
-    for i in range(samples_per_side + 1):
-        for j in range(samples_per_side + 1):
-            x = min_x + i * dx
-            y = min_y + j * dy
-            
-            # 检查点是否在砖块内（简化为矩形）
-            if min_x <= x <= max_x and min_y <= y <= max_y:
-                sample_points.append((x, y))
-                
-                # 检查是否在多边形内
-                if is_point_in_poly(x, y, polygon):
-                    inside_points.append((x, y))
-    
-    if not inside_points:
-        return None
-    
-    # 估算裁切面积
-    total_samples = len(sample_points)
-    inside_samples = len(inside_points)
-    
-    if total_samples == 0:
-        return None
-    
-    full_area = cell.width * cell.height
-    cut_area = full_area * (inside_samples / total_samples)
-    
-    # 如果裁切面积太小，忽略
-    min_area_ratio = 0.1  # 最小面积比例
-    if cut_area < full_area * min_area_ratio:
-        return None
-    
-    # 计算裁切边界（简化）
-    if inside_points:
-        xs, ys = zip(*inside_points)
-        cut_bounds = [
-            (min(xs), min(ys)),
-            (max(xs), min(ys)),
-            (max(xs), max(ys)),
-            (min(xs), max(ys))
-        ]
-    else:
-        cut_bounds = cell.bounds
-    
-    return {
-        'type': 'cut',
-        'centroid': cell.centroid,
-        'bounds': cut_bounds,
-        'original_bounds': cell.bounds,
-        'area': cut_area,
-        'angle': cell.angle,
-        'cut_ratio': cut_area / full_area
-    }
+    # 按极角排序
+    sorted_points = sorted(points, key=lambda p: (math.atan2(p[1] - start_point[1], p[0] - start_point[0]), (p[0]-start_point[0])**2 + (p[1]-start_point[1])**2))
+
+    hull = []
+    for point in sorted_points:
+        while len(hull) >= 2 and cross_product(hull[-2], hull[-1], point) <= 0:
+            hull.pop()
+        hull.append(point)
+        
+    return hull
 
 
 def clip_with_shapely(cell: GridCell, polygon: List[Tuple[float, float]],
@@ -315,11 +381,11 @@ def clip_with_shapely(cell: GridCell, polygon: List[Tuple[float, float]],
         裁切结果
     """
     try:
-        from shapely.geometry import Polygon
+        from shapely.geometry import Polygon, Point, LineString, MultiPolygon
         from shapely.ops import unary_union
         
         # 使用预计算的Shapely对象或创建新的
-        target_poly = target_shapely_polygon if target_shapely_polygon else Polygon(polygon)
+        target_poly = target_shapely_polygon if target_shapely_polygon is not None else Polygon(polygon)
         cell_poly = Polygon(cell.bounds)
         
         # 计算交集
@@ -333,16 +399,29 @@ def clip_with_shapely(cell: GridCell, polygon: List[Tuple[float, float]],
         full_area = cell.width * cell.height
         
         # 检查最小面积
-        min_area_ratio = 0.1
+        min_area_ratio = 0.01  # 降低最小面积阈值
         if cut_area < full_area * min_area_ratio:
             return None
         
-        # 获取交集边界
-        if hasattr(intersection, 'exterior'):
-            cut_bounds = list(intersection.exterior.coords[:-1])  # 去掉重复的最后一个点
+        # 正确提取交集边界
+        cut_bounds = None
+        if isinstance(intersection, Polygon):
+            # 单个多边形
+            if intersection.exterior is not None:
+                cut_bounds = list(intersection.exterior.coords[:-1])  # 去掉重复的最后一个点
+        elif isinstance(intersection, MultiPolygon):
+            # 多个多边形，取面积最大的一个
+            largest_poly = max(intersection.geoms, key=lambda p: p.area)
+            if largest_poly.exterior is not None:
+                cut_bounds = list(largest_poly.exterior.coords[:-1])
+        elif isinstance(intersection, (Point, LineString)):
+            # 交集退化为点或线，不生成砖块
+            return None
         else:
-            # 处理多个几何体的情况
-            cut_bounds = cell.bounds
+            cut_bounds = cell.bounds  # 回退到原始边界
+        
+        if cut_bounds is None or len(cut_bounds) < 3:
+            return None
         
         # V3优化: 不再返回 'geometry'，因为它是一个大的Shapely对象
         return {
@@ -356,17 +435,93 @@ def clip_with_shapely(cell: GridCell, polygon: List[Tuple[float, float]],
         }
         
     except ImportError:
-        # Shapely未安装，回退到简单算法
-        return clip_naive(cell, polygon)
+        # Shapely未安装
+        logger.warning("Shapely library not installed, cannot perform clipping.")
+        return None
     except Exception as e:
-        # 其他错误，回退到简单算法
-        print(f"Shapely裁切失败: {e}")
-        return clip_naive(cell, polygon)
+        # 其他错误
+        logger.error(f"Shapely clipping failed: {e}", exc_info=True)
+        return None
 
 
-def clip_with_clipperd(cell: GridCell, polygon: List[Tuple[float, float]]) -> Optional[Dict]:
+def clip_with_pythonocc(cell: GridCell, polygon: List[Tuple[float, float]],
+                        target_occ_geom: Optional[GeometryObject] = None) -> Optional[Dict]: # 新增参数
     """
-    使用ClipperD库进行高性能裁切
+    使用 pythonocc-core 几何引擎进行精确裁切
+    
+    Args:
+        cell: 网格单元
+        polygon: 多边形顶点列表
+        target_occ_geom: (可选) 预计算的OCC几何对象
+    
+    Returns:
+        裁切结果
+    """
+    try:
+        # 获取 pythonocc 适配器
+        adapter = get_geometry_adapter('pythonocc')
+        
+        # 砖块几何对象每次都需要创建
+        tile_geom = adapter.create_polygon(cell.bounds)
+        
+        # 如果没有传入预计算的多边形对象，则创建；否则直接使用
+        if target_occ_geom is None:
+            polygon_geom = adapter.create_polygon(polygon)
+        else:
+            polygon_geom = target_occ_geom
+        
+        # 检查是否相交
+        if not adapter.intersects(tile_geom, polygon_geom):
+            return None
+        
+        # 计算交集
+        intersection = adapter.intersection(tile_geom, polygon_geom)
+        
+        # 检查结果是否为空
+        if adapter.is_empty(intersection):
+            return None
+        
+        # 获取裁切后的面积
+        cut_area = adapter.get_area(intersection)
+        full_area = cell.width * cell.height
+        
+        # 检查最小面积比例（降低阈值以保留更多边缘砖块）
+        min_area_ratio = 0.001  # 从1%降低到0.1%
+        if cut_area < full_area * min_area_ratio:
+            return None
+        
+        # 获取裁切后的边界顶点
+        cut_bounds = adapter.get_vertices(intersection)
+        
+        if not cut_bounds or len(cut_bounds) < 3:
+            return None
+        
+        # print(f"[PYTHONOCC_CLIP] 成功裁切，面积: {cut_area}, 顶点数: {len(cut_bounds)}")
+        
+        return {
+            'type': 'cut',
+            'centroid': cell.centroid,
+            'bounds': cut_bounds,
+            'original_bounds': cell.bounds,
+            'area': cut_area,
+            'angle': cell.angle,
+            'cut_ratio': cut_area / full_area
+        }
+        
+    except Exception as e:
+        logger.error(f"PythonOCC clipping failed: {e}", exc_info=True)
+        return None
+
+
+def clip_with_precise(*args, **kwargs):
+    """Deprecated: precise clipping removed. Always returns None."""
+    return None
+
+
+def clip_with_pyclipper(cell: GridCell, polygon: List[Tuple[float, float]],
+                        target_shapely_polygon: Optional[ShapelyPolygon] = None) -> Optional[Dict]:
+    """
+    使用 pyclipper 库进行高性能裁切。
     
     Args:
         cell: 网格单元
@@ -375,9 +530,61 @@ def clip_with_clipperd(cell: GridCell, polygon: List[Tuple[float, float]]) -> Op
     Returns:
         裁切结果
     """
-    # TODO: 实现ClipperD接口
-    # 目前回退到简单算法
-    return clip_naive(cell, polygon)
+    try:
+        # 定义一个缩放因子，将浮点坐标转换为整数，以避免精度问题
+        scale_factor = 1e6
+        
+        # 转换坐标
+        subj = [(int(p[0] * scale_factor), int(p[1] * scale_factor)) for p in cell.bounds]
+        clip = [(int(p[0] * scale_factor), int(p[1] * scale_factor)) for p in polygon]
+        
+        # 创建 Pyclipper 对象并执行交集运算
+        pc = pyclipper.Pyclipper()
+        pc.AddPath(subj, pyclipper.PT_SUBJECT, True)
+        pc.AddPath(clip, pyclipper.PT_CLIP, True)
+        
+        solution = pc.Execute(pyclipper.CT_INTERSECTION, pyclipper.PFT_EVENODD, pyclipper.PFT_EVENODD)
+        
+        if not solution:
+            return None
+            
+        # 找到面积最大的多边形作为结果
+        # pyclipper.Area returns an int/float, so it's safe to use as a key
+        largest_poly = max(solution, key=pyclipper.Area)
+        
+        # 将坐标转换回浮点数
+        cut_bounds = [(p[0] / scale_factor, p[1] / scale_factor) for p in largest_poly]
+        
+        if len(cut_bounds) < 3:
+            return None
+            
+        # 计算面积
+        cut_area = polygon_area(cut_bounds)
+        full_area = cell.width * cell.height
+        
+        # 检查最小面积
+        min_area_ratio = 0.001
+        if cut_area < full_area * min_area_ratio:
+            return None
+            
+        # print(f"[PYCLIPPER_CLIP] 成功裁切，面积: {cut_area}, 顶点数: {len(cut_bounds)}")
+        
+        return {
+            'type': 'cut',
+            'centroid': cell.centroid,
+            'bounds': cut_bounds,
+            'original_bounds': cell.bounds,
+            'area': cut_area,
+            'angle': cell.angle,
+            'cut_ratio': cut_area / full_area
+        }
+        
+    except ImportError:
+        logger.warning("Pyclipper library not installed, cannot perform clipping.")
+        return None
+    except Exception as e:
+        logger.error(f"Pyclipper clipping failed: {e}", exc_info=True)
+        return None
 
 
 def paving_layout(polygon: List[Tuple[float, float]], 

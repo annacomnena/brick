@@ -10,13 +10,32 @@ import sys
 import unittest
 import time
 from io import StringIO
+import subprocess
+import argparse
 
 # 添加项目路径
 project_root = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, project_root)
 
-def discover_and_run_tests():
+def install_dependencies():
+    """安装依赖项"""
+    requirements_path = os.path.join(project_root, 'web_api', 'requirements.txt')
+    if not os.path.exists(requirements_path):
+        print(f"警告: requirements.txt 文件未找到于 {requirements_path}")
+        return
+    
+    print(f"正在从 {requirements_path} 安装依赖项...")
+    try:
+        subprocess.check_call([sys.executable, '-m', 'pip', 'install', '-r', requirements_path])
+        print("依赖项安装成功。")
+    except subprocess.CalledProcessError as e:
+        print(f"错误: 依赖项安装失败: {e}")
+        sys.exit(1)
+
+def discover_and_run_tests(install_deps=True):
     """发现并运行所有测试"""
+    if install_deps:
+        install_dependencies()
     print("=" * 70)
     print("砖块铺装优化系统 - 单元测试运行器")
     print("=" * 70)
@@ -160,7 +179,7 @@ def run_specific_module_tests():
         return False
     
     if choice == '5':
-        return discover_and_run_tests()
+        return discover_and_run_tests(install_deps=True)
     
     module_name, filename = modules[choice]
     test_file = os.path.join(project_root, 'tests', filename)
@@ -188,17 +207,32 @@ def run_specific_module_tests():
 
 def main():
     """主函数"""
-    if len(sys.argv) > 1:
-        if sys.argv[1] == '--interactive':
-            return run_specific_module_tests()
-        elif sys.argv[1] == '--help':
-            print("用法:")
-            print("  python run_tests.py                运行所有测试")
-            print("  python run_tests.py --interactive  交互式选择测试模块")
-            print("  python run_tests.py --help         显示帮助信息")
-            return True
+    parser = argparse.ArgumentParser(
+        description="砖块铺装优化系统测试运行器",
+        formatter_class=argparse.RawTextHelpFormatter,
+        epilog="""用法示例:
+  python run_tests.py                # 运行所有测试 (默认安装依赖)
+  python run_tests.py --no-install   # 运行所有测试 (跳过安装)
+  python run_tests.py --interactive  # 进入交互式模式
+"""
+    )
+    parser.add_argument(
+        '--interactive',
+        action='store_true',
+        help='交互式选择测试模块'
+    )
+    parser.add_argument(
+        '--no-install',
+        action='store_true',
+        help='跳过依赖项安装'
+    )
     
-    return discover_and_run_tests()
+    args = parser.parse_args()
+
+    if args.interactive:
+        return run_specific_module_tests()
+    
+    return discover_and_run_tests(install_deps=not args.no_install)
 
 
 if __name__ == '__main__':

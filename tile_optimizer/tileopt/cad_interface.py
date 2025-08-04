@@ -124,6 +124,7 @@ class CADInterface:
             self.create_layer("TARGET_AREA", color=1)
             self.create_layer("FULL_TILES", color=3)
             self.create_layer("CUT_TILES", color=4)
+            self.create_layer("ORIGINAL_BOUNDS", color=8) # 新增图层，用于显示原始砖块轮廓
 
             # 从布局对象中获取原始坐标系信息
             origin = layout.origin
@@ -149,13 +150,22 @@ class CADInterface:
                     drawn_full = result_full.get('drawn_count', 0) if result_full else 0
                     print(f"批量绘制完整砖块: {drawn_full} / {len(full_tiles_wcs_m)} 个")
 
-                # 4. 批量变换并绘制切割砖块
+                # 4. 批量变换并绘制切割砖块及其原始边界
                 if cut_tiles_ucs_cm:
+                    # 绘制裁切后的形状
                     cut_tiles_wcs_cm = [ucs_to_wcs_np(np.array(v), origin, angle) for v in cut_tiles_ucs_cm]
                     cut_tiles_wcs_m = [(v / 100.0).tolist() for v in cut_tiles_wcs_cm]
                     result_cut = self.acad_conn.draw_polygons_batch(cut_tiles_wcs_m, "CUT_TILES", closed=True)
                     drawn_cut = result_cut.get('drawn_count', 0) if result_cut else 0
                     print(f"批量绘制裁切砖块: {drawn_cut} / {len(cut_tiles_wcs_m)} 个")
+
+                    # 绘制原始边界
+                    original_bounds_ucs_cm = [tile.get('original_bounds', []) for tile in layout_dict['cut_tiles'] if tile.get('original_bounds')]
+                    original_bounds_wcs_cm = [ucs_to_wcs_np(np.array(v), origin, angle) for v in original_bounds_ucs_cm]
+                    original_bounds_wcs_m = [(v / 100.0).tolist() for v in original_bounds_wcs_cm]
+                    result_orig = self.acad_conn.draw_polygons_batch(original_bounds_wcs_m, "ORIGINAL_BOUNDS", closed=True)
+                    drawn_orig = result_orig.get('drawn_count', 0) if result_orig else 0
+                    print(f"批量绘制原始边界: {drawn_orig} / {len(original_bounds_wcs_m)} 个")
 
             self.acad_conn.zoom_extents()
             print("砖块布局绘制完成")
@@ -318,6 +328,7 @@ def export_layout_to_dxf(layout: TileLayout, target_polygon: List[Tuple[float, f
         doc.layers.new('POLYGON', dxfattribs={'color': colors.BLUE})
         doc.layers.new('FULL_TILES', dxfattribs={'color': colors.GREEN})
         doc.layers.new('CUT_TILES', dxfattribs={'color': colors.YELLOW})
+        doc.layers.new('ORIGINAL_BOUNDS', dxfattribs={'color': colors.CYAN}) # 新增图层
 
         # 从布局对象中获取原始坐标系信息
         origin = layout.origin
@@ -347,15 +358,26 @@ def export_layout_to_dxf(layout: TileLayout, target_polygon: List[Tuple[float, f
                     tile_verts.append(tile_verts[0])
                 msp.add_lwpolyline(tile_verts, dxfattribs={'layer': 'FULL_TILES'})
 
-        # 批量变换并绘制切割砖块
-        cut_tiles_ucs_cm = [tile.get('bounds', []) for tile in layout_dict['cut_tiles'] if tile.get('bounds')]
-        if cut_tiles_ucs_cm:
+        # 批量变换并绘制切割砖块及其原始边界
+        cut_tiles_data = layout_dict['cut_tiles']
+        if cut_tiles_data:
+            # 绘制裁切后的形状
+            cut_tiles_ucs_cm = [tile.get('bounds', []) for tile in cut_tiles_data if tile.get('bounds')]
             cut_tiles_wcs_cm = [ucs_to_wcs_np(np.array(v), origin, angle) for v in cut_tiles_ucs_cm]
             cut_tiles_wcs_m = [(v / 100.0).tolist() for v in cut_tiles_wcs_cm]
             for tile_verts in cut_tiles_wcs_m:
-                if tile_verts[0] != tile_verts[-1]:
+                if tile_verts and tile_verts[0] != tile_verts[-1]:
                     tile_verts.append(tile_verts[0])
                 msp.add_lwpolyline(tile_verts, dxfattribs={'layer': 'CUT_TILES'})
+
+            # 绘制原始边界
+            original_bounds_ucs_cm = [tile.get('original_bounds', []) for tile in cut_tiles_data if tile.get('original_bounds')]
+            original_bounds_wcs_cm = [ucs_to_wcs_np(np.array(v), origin, angle) for v in original_bounds_ucs_cm]
+            original_bounds_wcs_m = [(v / 100.0).tolist() for v in original_bounds_wcs_cm]
+            for tile_verts in original_bounds_wcs_m:
+                if tile_verts and tile_verts[0] != tile_verts[-1]:
+                    tile_verts.append(tile_verts[0])
+                msp.add_lwpolyline(tile_verts, dxfattribs={'layer': 'ORIGINAL_BOUNDS'})
         
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         doc.saveas(output_path)

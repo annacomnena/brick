@@ -14,6 +14,7 @@ import random
 import time
 import traceback
 import queue
+import logging
 from typing import List, Dict, Tuple, Optional, Callable, Any
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import multiprocessing as mp
@@ -24,6 +25,14 @@ from .evaluation import evaluate_layout_quality, EvaluationMetrics
 from .geometry_utils import polygon_area
 from .params import OptimizationParams
 
+# 尝试从新的 gpu 子包中导入
+try:
+    from .gpu.gpu_optimizer import GpuOptimizer, GPU_ENABLED
+except (ImportError, ModuleNotFoundError):
+    GpuOptimizer = None
+    GPU_ENABLED = False
+
+logger = logging.getLogger(__name__)
 
 # 导入 app.py 中定义的异常，或者在这里重新定义一个
 # 为了解耦，我们在这里定义一个本地的异常
@@ -101,43 +110,46 @@ def generate_parameter_grid(opt_params: OptimizationParams) -> List[Dict]:
     return param_grid
 
 
-def worker(task_queue, result_queue):
+def worker(task_queue, result_queue, stop_event):
     """
     工作进程函数，从任务队列获取任务并将结果放入结果队列
     
     Args:
         task_queue: 任务队列，包含待评估的参数组合
         result_queue: 结果队列，用于返回评估结果
+        stop_event: 多进程事件，用于通知工作进程停止
     """
-    while True:
+    while not stop_event.is_set():
         try:
             # 从任务队列获取任务
-            task = task_queue.get(timeout=1.0)
+            task = task_queue.get(timeout=0.2)
             
             # 检查是否为停止信号
             if task == 'STOP':
                 break
                 
-            # 执行参数评估
-            result = evaluate_single_params(task)
+            # 执行参数评估，现在传递 stop_event
+            result = evaluate_single_params(task, stop_event=stop_event)
             result_queue.put(result)
             
         except queue.Empty:
-            # 队列为空，继续等待
+            # 队列为空，继续检查停止信号
             continue
         except Exception as e:
             # 将错误信息放入结果队列
+            logger.error(f"Worker process error: {e}", exc_info=True)
             error_result = {'error': f'Worker process error: {str(e)}'}
             result_queue.put(error_result)
             break
 
 
-def evaluate_single_params(args: Tuple) -> Dict:
+def evaluate_single_params(args: Tuple, stop_event: Optional[mp.Event] = None) -> Dict:
     """
     评估单个参数组合（用于多进程）
     
     Args:
         args: (polygon, shapely_polygon, params, eval_weights, origin, angle) 元组
+        stop_event: 用于检查任务是否被取消的事件
     
     Returns:
         包含参数、评估指标和布局摘要的字典
@@ -145,17 +157,23 @@ def evaluate_single_params(args: Tuple) -> Dict:
     polygon, shapely_polygon, params, eval_weights, origin, angle = args
     
     try:
-        # [DEBUG] 打印输入参数
-        print(f"[DEBUG] Evaluating params: {params}")
+        logger.debug(f"Evaluating params: {params}")
 
-        # 执行布局模拟，并传递原始坐标信息
-        layout = simulate_layout(polygon, params, shapely_polygon, origin=origin, angle_wcs=angle)
+        # 执行布局模拟，并传递 stop_event
+        layout = simulate_layout(
+            polygon,
+            params,
+            shapely_polygon,
+            origin=origin,
+            angle_wcs=angle,
+            stop_event=stop_event # 传递停止事件
+        )
         
         # [DEBUG] 打印布局结果
         total_placed_tiles = layout.get_total_tiles()
-        print(f"[DEBUG] Layout simulation done. Placed {total_placed_tiles} tiles.")
+        logger.debug(f"Layout simulation done. Placed {total_placed_tiles} tiles.")
         if total_placed_tiles == 0:
-            print(f"[DEBUG] No tiles were placed for params: {params}")
+            logger.debug(f"No tiles were placed for params: {params}")
 
         # 计算评估指标
         metrics = evaluate_layout_quality(
@@ -166,14 +184,15 @@ def evaluate_single_params(args: Tuple) -> Dict:
         
         # [DEBUG] 打印评估指标
         if metrics.composite_score == 0 and total_placed_tiles > 0:
-             print(f"[DEBUG] WARNING: Score is 0 despite placing tiles. Metrics: {metrics.to_dict()}")
+             logger.warning(f"Score is 0 despite placing tiles. Metrics: {metrics.to_dict()}")
         elif total_placed_tiles > 0:
-             print(f"[DEBUG] Metrics: {metrics.to_dict()}")
+             logger.debug(f"Metrics: {metrics.to_dict()}")
 
-        # 返回精简后的结果，不包含完整的 TileLayout 对象
+        # 返回精简后的结果，同时包含 metrics 对象和它的字典形式
         return {
             'params': params,
-            'metrics': metrics.to_dict(), # 转换为字典，避免传递 EvaluationMetrics 对象
+            'metrics_obj': metrics, # 保留原始对象
+            'metrics': metrics.to_dict(), # 转换为字典，用于序列化
             'score': metrics.composite_score,
             'layout_summary': { # 只保留布局的摘要信息
                 'total_tiles': layout.get_total_tiles(),
@@ -184,10 +203,12 @@ def evaluate_single_params(args: Tuple) -> Dict:
             }
         }
         
+    except TaskCancelledError:
+        # 如果是任务取消，则静默地返回一个可识别的标记
+        return {'status': 'cancelled'}
     except Exception as e:
         # 返回失败结果并打印详细堆栈，便于排查类型错误等问题
-        print(f"参数评估失败: {params}, 错误: {e}")
-        print(traceback.format_exc())
+        logger.error(f"Parameter evaluation failed for params: {params}. Error: {e}", exc_info=True)
         # 返回一个包含错误信息的字典
         return {
             'params': params,
@@ -201,7 +222,8 @@ def evaluate_single_params(args: Tuple) -> Dict:
 def grid_search_optimization(polygon: List[Tuple[float, float]],
                            opt_params: OptimizationParams,
                            progress_callback: Optional[Callable] = None,
-                           result_callback: Optional[Callable] = None) -> OptimizationResult:
+                           result_callback: Optional[Callable] = None,
+                           stop_event: Optional[mp.Event] = None) -> OptimizationResult:
     """
     网格搜索优化（使用手动管理的进程池）
     
@@ -219,7 +241,7 @@ def grid_search_optimization(polygon: List[Tuple[float, float]],
     param_grid = generate_parameter_grid(opt_params)
     total_params = len(param_grid)
     
-    print(f"开始网格搜索优化，总参数组合数: {total_params}")
+    logger.info(f"Starting grid search optimization with {total_params} parameter combinations.")
     
     result = OptimizationResult()
     result.total_evaluated = total_params
@@ -234,15 +256,18 @@ def grid_search_optimization(polygon: List[Tuple[float, float]],
     bounds = shapely_polygon.bounds
     origin = (bounds[0], bounds[1])
     
-    # 创建管理器和队列
+    # 创建管理器、队列和停止事件
     manager = mp.Manager()
     task_queue = manager.Queue()
     result_queue = manager.Queue()
+    # 如果外部没有提供 stop_event，则在此处创建一个，以支持从外部取消
+    if stop_event is None:
+        stop_event = mp.Event()
     
     # 启动工作进程池
     workers = []
     for _ in range(max_workers):
-        p = mp.Process(target=worker, args=(task_queue, result_queue))
+        p = mp.Process(target=worker, args=(task_queue, result_queue, stop_event))
         p.daemon = True  # 设置为守护进程，主进程退出时它们也会退出
         workers.append(p)
         p.start()
@@ -260,18 +285,30 @@ def grid_search_optimization(polygon: List[Tuple[float, float]],
         
         # 主循环：收集结果并处理取消
         completed = 0
+        
         while completed < total_params:
             # 检查取消信号（这是关键）
             if progress_callback:
-                # 这个回调可能会抛出 TaskCancelledError
-                progress_callback(completed, total_params, best_score)
-            
+                # 简化进度报告，不再包含分阶段信息
+                progress_callback(
+                    completed,
+                    total_params,
+                    best_score,
+                    stage='running', # 统一阶段名称
+                    stage_progress=(completed / total_params) if total_params > 0 else 0
+                )
+
             # 从结果队列获取结果（非阻塞或短时阻塞）
             try:
-                res = result_queue.get(timeout=0.5)  # 等待0.5秒
+                res = result_queue.get(timeout=0.1)
                 
+                if res.get('status') == 'cancelled':
+                    logger.info("Worker reported cancellation, stopping.")
+                    stop_event.set() # 确保所有其他工作进程也停止
+                    break
+
                 if isinstance(res, dict) and 'error' in res:
-                    print(f"一个工作进程遇到错误: {res['error']}")
+                    logger.error(f"A worker process encountered an error: {res['error']}")
                     completed += 1
                     continue
                 
@@ -285,7 +322,7 @@ def grid_search_optimization(polygon: List[Tuple[float, float]],
                     try:
                         result_callback(result_item)
                     except Exception as e:
-                        print(f"Result callback failed: {e}")
+                        logger.error(f"Result callback failed: {e}", exc_info=True)
 
                 # 更新最佳结果
                 # 注意：metrics 现在是字典，需要访问 'composite_score'
@@ -300,28 +337,38 @@ def grid_search_optimization(polygon: List[Tuple[float, float]],
                 # 打印进度
                 if completed % max(1, total_params // 20) == 0:
                     progress = completed / total_params * 100
-                    print(f"进度: {progress:.1f}% ({completed}/{total_params}), "
-                          f"当前最佳评分: {best_score:.3f}")
+                    logger.info(f"Progress: {progress:.1f}% ({completed}/{total_params}), "
+                                f"Current best score: {best_score:.3f}")
                 
             except queue.Empty:
                 continue
                 
     except TaskCancelledError as e:
-        print(f"捕获到任务取消信号: {e}")
+        logger.info(f"Task cancellation signal received: {e}")
         result.status = 'cancelled'
+        stop_event.set() # 确保所有工作进程都会收到停止信号
         
     finally:
-        print("开始清理工作进程...")
+        logger.info("Cleaning up worker processes...")
+        # 发送停止信号给所有工作进程
+        for _ in range(len(workers)):
+            try:
+                task_queue.put('STOP', timeout=0.1)
+            except queue.Full:
+                pass
+        
         for p in workers:
+            p.join(timeout=2.0) # 等待进程正常退出
             if p.is_alive():
+                logger.warning(f"Worker process {p.pid} did not exit gracefully, terminating.")
                 p.terminate()
                 p.join(timeout=1.0)
-        print("所有工作进程已清理。")
+        logger.info("All worker processes have been cleaned up.")
     
     result.optimization_time = time.time() - start_time
     
-    print(f"网格搜索完成，耗时: {result.optimization_time:.2f}秒")
-    print(f"最佳评分: {best_score:.3f}")
+    logger.info(f"Grid search finished in {result.optimization_time:.2f} seconds.")
+    logger.info(f"Best score: {best_score:.3f}")
     
     return result
 
@@ -330,7 +377,8 @@ def random_search_optimization(polygon: List[Tuple[float, float]],
                              opt_params: OptimizationParams,
                              num_samples: int = 1000,
                              progress_callback: Optional[Callable] = None,
-                             result_callback: Optional[Callable] = None) -> OptimizationResult:
+                             result_callback: Optional[Callable] = None,
+                             stop_event: Optional[mp.Event] = None) -> OptimizationResult:
     """
     随机搜索优化（使用手动管理的进程池）
     
@@ -345,7 +393,7 @@ def random_search_optimization(polygon: List[Tuple[float, float]],
     """
     start_time = time.time()
     
-    print(f"开始随机搜索优化，采样数量: {num_samples}")
+    logger.info(f"Starting random search optimization with {num_samples} samples.")
     
     result = OptimizationResult()
     result.total_evaluated = num_samples
@@ -363,15 +411,18 @@ def random_search_optimization(polygon: List[Tuple[float, float]],
     bounds = shapely_polygon.bounds
     origin = (bounds[0], bounds[1])
     
-    # 创建管理器和队列
+    # 创建管理器、队列和停止事件
     manager = mp.Manager()
     task_queue = manager.Queue()
     result_queue = manager.Queue()
+    # 如果外部没有提供 stop_event，则在此处创建一个，以支持从外部取消
+    if stop_event is None:
+        stop_event = mp.Event()
     
     # 启动工作进程池
     workers = []
     for _ in range(max_workers):
-        p = mp.Process(target=worker, args=(task_queue, result_queue))
+        p = mp.Process(target=worker, args=(task_queue, result_queue, stop_event))
         p.daemon = True  # 设置为守护进程，主进程退出时它们也会退出
         workers.append(p)
         p.start()
@@ -392,15 +443,26 @@ def random_search_optimization(polygon: List[Tuple[float, float]],
         while completed < num_samples:
             # 检查取消信号（这是关键）
             if progress_callback:
-                # 这个回调可能会抛出 TaskCancelledError
-                progress_callback(completed, num_samples, best_score)
+                # 简化进度报告
+                progress_callback(
+                    completed,
+                    num_samples,
+                    best_score,
+                    stage='running',
+                    stage_progress=(completed / num_samples) if num_samples > 0 else 0
+                )
             
             # 从结果队列获取结果（非阻塞或短时阻塞）
             try:
-                res = result_queue.get(timeout=0.5)  # 等待0.5秒
+                res = result_queue.get(timeout=0.1)
                 
+                if res.get('status') == 'cancelled':
+                    logger.info("Worker reported cancellation, stopping.")
+                    stop_event.set()
+                    break
+
                 if isinstance(res, dict) and 'error' in res:
-                    print(f"一个工作进程遇到错误: {res['error']}")
+                    logger.error(f"A worker process encountered an error: {res['error']}")
                     completed += 1
                     continue
                 
@@ -414,7 +476,7 @@ def random_search_optimization(polygon: List[Tuple[float, float]],
                     try:
                         result_callback(result_item)
                     except Exception as e:
-                        print(f"Result callback failed: {e}")
+                        logger.error(f"Result callback failed: {e}", exc_info=True)
 
                 # 更新最佳结果
                 # 注意：metrics 现在是字典，需要访问 'composite_score'
@@ -428,28 +490,37 @@ def random_search_optimization(polygon: List[Tuple[float, float]],
                 # 打印进度
                 if completed % max(1, num_samples // 20) == 0:
                     progress = completed / num_samples * 100
-                    print(f"进度: {progress:.1f}% ({completed}/{num_samples}), "
-                          f"当前最佳评分: {best_score:.3f}")
+                    logger.info(f"Progress: {progress:.1f}% ({completed}/{num_samples}), "
+                                f"Current best score: {best_score:.3f}")
                 
             except queue.Empty:
                 continue
                 
     except TaskCancelledError as e:
-        print(f"捕获到任务取消信号: {e}")
+        logger.info(f"Task cancellation signal received: {e}")
         result.status = 'cancelled'
+        stop_event.set()
         
     finally:
-        print("开始清理工作进程...")
+        logger.info("Cleaning up worker processes...")
+        for _ in range(len(workers)):
+            try:
+                task_queue.put('STOP', timeout=0.1)
+            except queue.Full:
+                pass
+        
         for p in workers:
+            p.join(timeout=2.0)
             if p.is_alive():
+                logger.warning(f"Worker process {p.pid} did not exit gracefully, terminating.")
                 p.terminate()
                 p.join(timeout=1.0)
-        print("所有工作进程已清理。")
+        logger.info("All worker processes have been cleaned up.")
     
     result.optimization_time = time.time() - start_time
     
-    print(f"随机搜索完成，耗时: {result.optimization_time:.2f}秒")
-    print(f"最佳评分: {best_score:.3f}")
+    logger.info(f"Random search finished in {result.optimization_time:.2f} seconds.")
+    logger.info(f"Best score: {best_score:.3f}")
     
     return result
 
@@ -552,7 +623,14 @@ def genetic_search_optimization(polygon: List[Tuple[float, float]],
         
         # 进度回调
         if progress_callback:
-            progress_callback(generation + 1, generations, best_score)
+            # 使用新的回调格式，对于遗传算法，我们只有一个阶段 'evolving'
+            progress_callback(
+                generation + 1,
+                generations,
+                best_score,
+                stage='evolving',
+                stage_progress=((generation + 1) / generations) if generations > 0 else 0
+            )
     
     # 排序结果
     all_results.sort(key=lambda x: x['score'], reverse=True)
@@ -809,6 +887,118 @@ class TileOptimizer:
         return perform_optimization(polygon, opt_params, method, **kwargs)
 
 
+def grid_search_gpu(polygon: List[Tuple[float, float]],
+                    opt_params: OptimizationParams,
+                    **kwargs) -> OptimizationResult:
+    """
+    使用 GPU 加速的网格搜索优化。
+    """
+    start_time = time.time()
+    
+    # 1. 生成参数网格
+    param_grid = generate_parameter_grid(opt_params)
+    total_params = len(param_grid)
+    print(f"开始 GPU 网格搜索，总参数组合数: {total_params}")
+
+    # 将参数字典列表转换为 NumPy 数组以便传输
+    # 注意：顺序必须与 GPU 内核中的访问顺序一致
+    param_array = np.array([
+        [p['angle'], p['offset_x'], p['offset_y'], p['gap']] for p in param_grid
+    ], dtype=np.float32)
+
+    # 2. 执行 GPU 批量评估
+    gpu_optimizer = GpuOptimizer(
+        polygon=polygon,
+        tile_width=opt_params.tile_width,
+        tile_height=opt_params.tile_height,
+        params_list=param_array,
+        eval_weights=opt_params.eval_weights
+    )
+    scores = gpu_optimizer.run()['scores']
+    gpu_optimizer.cleanup()
+
+    # 3. 找到最佳结果
+    best_idx = np.argmax(scores)
+    best_score = scores[best_idx]
+    best_params = param_grid[best_idx]
+
+    # 4. 填充结果对象
+    result = OptimizationResult()
+    result.best_params = best_params
+    result.total_evaluated = total_params
+    result.optimization_time = time.time() - start_time
+    
+    # 注意：为了获取 best_metrics 和 best_layout，我们需要用找到的最佳参数
+    # 在 CPU 上重新运行一次模拟。这是因为我们的 GPU 内核目前只返回了分数。
+    # 这是一个常见的设计模式，以避免从 GPU 传回大量几何数据。
+    print("使用最佳参数在 CPU 上重新运行以获取详细布局...")
+    final_layout = simulate_layout(polygon, best_params)
+    result.best_metrics = evaluate_layout_quality(
+        final_layout, polygon,
+        best_params['tile_width'], best_params['tile_height'],
+        opt_params.eval_weights
+    )
+def random_search_gpu(polygon: List[Tuple[float, float]],
+                      opt_params: OptimizationParams,
+                      num_samples: int = 1000,
+                      **kwargs) -> OptimizationResult:
+    """
+    使用 GPU 加速的随机搜索优化。
+    """
+    start_time = time.time()
+
+    # 1. 生成随机参数
+    random_params = generate_random_params(opt_params, num_samples)
+    print(f"开始 GPU 随机搜索，采样数量: {num_samples}")
+
+    param_array = np.array([
+        [p['angle'], p['offset_x'], p['offset_y'], p['gap']] for p in random_params
+    ], dtype=np.float32)
+
+    # 2. 执行 GPU 批量评估
+    gpu_optimizer = GpuOptimizer(
+        polygon=polygon,
+        tile_width=opt_params.tile_width,
+        tile_height=opt_params.tile_height,
+        params_list=param_array,
+        eval_weights=opt_params.eval_weights
+    )
+    scores = gpu_optimizer.run()['scores']
+    gpu_optimizer.cleanup()
+
+    # 3. 找到最佳结果
+    best_idx = np.argmax(scores)
+    best_score = scores[best_idx]
+    best_params = random_params[best_idx]
+
+    # 4. 填充结果对象
+    result = OptimizationResult()
+    result.best_params = best_params
+    result.total_evaluated = num_samples
+    result.optimization_time = time.time() - start_time
+    
+    # 在 CPU 上重新运行以获取详细布局
+    print("使用最佳参数在 CPU 上重新运行以获取详细布局...")
+    final_layout = simulate_layout(polygon, best_params)
+    result.best_metrics = evaluate_layout_quality(
+        final_layout, polygon,
+        best_params['tile_width'], best_params['tile_height'],
+        opt_params.eval_weights
+    )
+    result.best_layout = final_layout
+
+    print(f"GPU 随机搜索完成，耗时: {result.optimization_time:.2f}秒")
+    print(f"最佳评分: {best_score:.3f}")
+    
+    return result
+    result.best_layout = final_layout
+
+    print(f"GPU 网格搜索完成，耗时: {result.optimization_time:.2f}秒")
+    print(f"最佳评分: {best_score:.3f}")
+    
+    return result
+
+
 def perform_optimization(polygon: List[Tuple[float, float]],
                         opt_params: OptimizationParams,
                         method: str = 'grid',
@@ -838,5 +1028,15 @@ def perform_optimization(polygon: List[Tuple[float, float]],
     elif method == 'genetic':
         # 注意：遗传算法尚未修改为支持回调，如果使用会报错或行为不一致
         return genetic_search_optimization(polygon, opt_params, **kwargs)
+    elif method == 'grid_gpu':
+        if not GPU_ENABLED:
+            print("警告: GPU 环境不可用，自动回退到 CPU 网格搜索。")
+            return grid_search_optimization(polygon, opt_params, result_callback=result_callback, **kwargs)
+        return grid_search_gpu(polygon, opt_params, **kwargs)
+    elif method == 'random_gpu':
+        if not GPU_ENABLED:
+            print("警告: GPU 环境不可用，自动回退到 CPU 随机搜索。")
+            return random_search_optimization(polygon, opt_params, result_callback=result_callback, **kwargs)
+        return random_search_gpu(polygon, opt_params, **kwargs)
     else:
         raise ValueError(f"未知的优化方法: {method}")

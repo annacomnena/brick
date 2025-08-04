@@ -17,24 +17,38 @@ from datetime import datetime
 from typing import Dict, List, Any
 from threading import Lock, Thread
 import queue
+import logging
 import ezdxf # 用于生成DXF文件, 可能需要安装: pip install ezdxf
 from ezdxf.enums import TextEntityAlignment
 
-# 添加项目根目录到路径
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+# 修正 sys.path，使其指向项目根目录 (g:/code/brick)
+# 这样 'from tile_optimizer.web_api...' 这样的绝对导入才能正常工作
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+sys.path.insert(0, project_root)
 
+# 现在使用绝对导入
+from tile_optimizer.web_api.logging_config import setup_logging
+from tile_optimizer.tileopt.optimizer import TileOptimizer, TaskCancelledError, evaluate_single_params
+from tile_optimizer.tileopt.tiling_algorithms import simulate_layout
+from tile_optimizer.tileopt.evaluation import generate_evaluation_report
+from tile_optimizer.tileopt.presets import get_tile_presets, get_weight_presets, get_scenario_presets, get_optimization_params
+from tile_optimizer.tileopt.params import OptimizationParams
+from tile_optimizer.tileopt.geometry_utils import polygon_bounds, wcs_to_ucs_np
+from tile_optimizer.tileopt.autocad_connector.manager import AutoCADConnection
+from tile_optimizer.tileopt.cad_interface import CADInterface
+from tile_optimizer.tileopt import cad_interface as cad_interface_module
 from shapely.geometry import Polygon as ShapelyPolygon
-from tileopt.optimizer import TileOptimizer, TaskCancelledError, evaluate_single_params
-from tileopt.tiling_algorithms import simulate_layout
-from tileopt.evaluation import generate_evaluation_report
-from tileopt.presets import get_tile_presets, get_weight_presets, get_scenario_presets, get_optimization_params
-from tileopt.params import OptimizationParams
-from tileopt.geometry_utils import polygon_bounds, wcs_to_ucs_np
-from tileopt.autocad_connector.manager import AutoCADConnection
-from tileopt.cad_interface import CADInterface
-from tileopt import cad_interface as cad_interface_module
+# 导入 multiprocessing 以修复在 run_optimization_task 中可能出现的引用错误
+import multiprocessing as mp
+
+
+# 在创建 app 实例之前设置日志
+# 使用绝对路径来定位 logging.json
+logging_config_path = os.path.join(os.path.dirname(__file__), 'logging.json')
+setup_logging(default_path=logging_config_path)
 
 app = Flask(__name__)
+logger = logging.getLogger(__name__)
 CORS(app)  # 允许跨域请求
 
 # 配置
@@ -56,6 +70,10 @@ class OptimizationTask(db.Model):
     current_best_score = db.Column(db.Float, default=0)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
     
+    # 新增：分阶段进度字段
+    stage = db.Column(db.String(50), nullable=True, default='initializing') # e.g., 'scanline', 'clipping'
+    stage_progress = db.Column(db.Float, default=0) # Progress within the current stage (0-100)
+
     # 最终结果的摘要信息
     final_report = db.Column(db.Text, nullable=True)
     optimization_time = db.Column(db.Float, nullable=True)
@@ -73,6 +91,8 @@ class OptimizationTask(db.Model):
             'progress': self.progress,
             'current_best_score': self.current_best_score,
             'created_at': self.created_at.isoformat(),
+            'stage': self.stage,
+            'stage_progress': self.stage_progress,
         }
 
 class OptimizationResultItem(db.Model):
@@ -152,6 +172,60 @@ def health_check():
         'version': '1.0.0'
     })
 
+@app.route('/api/geometry-engine', methods=['GET'])
+def get_geometry_engine():
+    """获取当前几何引擎信息（简化版，始终报告核心引擎可用）"""
+    try:
+        # 获取默认优化参数中的裁切引擎
+        opt_params = OptimizationParams()
+        current_engine = opt_params.clip_engine
+        
+        # 始终报告核心引擎为可用，将检查责任交给运行时
+        engine_availability = {
+            'pythonocc': True,
+            'pyclipper': True,
+            'shapely': True,
+            'precise': True,
+            'naive': True
+        }
+        
+        return jsonify({
+            'success': True,
+            'data': {
+                'current_engine': current_engine,
+                'engine_availability': engine_availability,
+                'engine_descriptions': {
+                    'pythonocc': 'OpenCascade (高精度)',
+                    'pyclipper': 'Pyclipper (高性能)',
+                    'shapely': 'Shapely (标准)',
+                    'precise': 'Precise (备用)',
+                    'naive': 'Naive (调试)'
+                }
+            }
+        })
+    except Exception as e:
+        logger.error("Failed to get geometry engine info", exc_info=True)
+        return jsonify({
+            'success': False,
+            'error': str(e)
+        }), 500
+
+@app.route('/api/status', methods=['GET'])
+def get_system_status():
+    """获取系统状态，特别是 GPU 是否可用"""
+    try:
+        # 从新的、隔离的GPU模块路径导入GPU_ENABLED标志
+        from tileopt.gpu.gpu_optimizer import GPU_ENABLED
+    except (ImportError, ModuleNotFoundError):
+        GPU_ENABLED = False
+        
+    return jsonify({
+        'success': True,
+        'data': {
+            'gpu_enabled': GPU_ENABLED
+        }
+    })
+
 @app.route('/api/presets', methods=['GET'])
 def get_presets():
     """获取所有预设参数，包括自定义的"""
@@ -212,11 +286,13 @@ def run_optimization_task(task_id, polygon, origin, angle, opt_params, method, *
     with app.app_context():  # 为整个后台线程创建一个新的、独立的 Flask 应用上下文
         import numpy as np
         from queue import Queue, Empty
+        import multiprocessing as mp
+        import time
 
-        print("\n--- [BACKEND] Starting Optimization Task ---")
-        print(f"Task ID: {task_id}")
-        print(f"Method: {method}")
-        print(f"--- [BACKEND] End of Input Data ---\n")
+        logger.info(f"--- [BACKEND] Starting Optimization Task ---")
+        logger.info(f"Task ID: {task_id}")
+        logger.info(f"Method: {method}")
+        logger.info(f"--- [BACKEND] End of Input Data ---")
 
         # 使用线程安全的队列来解耦数据库写入和优化器回调
         result_queue = Queue()
@@ -224,16 +300,22 @@ def run_optimization_task(task_id, polygon, origin, angle, opt_params, method, *
         # 创建进度更新队列
         progress_queue = queue.Queue()
 
-        def progress_callback(completed, total, best_score):
+        # 获取信号文件路径
+        signal_dir = os.path.join(app.instance_path, 'signals')
+        stop_signal_file = os.path.join(signal_dir, f"{task_id}.stop")
+
+        def progress_callback(overall_progress, total_params, best_score, stage, stage_progress):
             with tasks_lock:
                 if tasks.get(task_id, {}).get('stop_requested', False):
                     raise TaskCancelledError("Task cancellation requested by user.")
 
-            # 将进度信息放入队列，避免在子进程中直接访问数据库
+            # 将包含阶段信息的完整进度字典放入队列
             progress_info = {
-                'completed': completed,
-                'total': total,
-                'best_score': best_score
+                'overall_progress': overall_progress,
+                'total_params': total_params,
+                'best_score': best_score,
+                'stage': stage,
+                'stage_progress': stage_progress
             }
             progress_queue.put(progress_info)
 
@@ -249,8 +331,13 @@ def run_optimization_task(task_id, polygon, origin, angle, opt_params, method, *
 
             polygon_ucs = wcs_to_ucs_np(np.array(polygon), origin, angle).tolist()
 
+            # 从内存中的 tasks 字典获取 stop_event
+            with tasks_lock:
+                stop_event = tasks.get(task_id, {}).get('stop_event')
+
             kwargs['progress_callback'] = progress_callback
             kwargs['result_callback'] = result_callback_to_queue
+            kwargs['stop_event'] = stop_event # 将停止事件传递给优化器
 
             # 在一个单独的线程中运行优化器，这样主线程可以处理队列
             opt_thread = Thread(target=optimizer.optimize, args=(polygon_ucs, opt_params, method), kwargs=kwargs)
@@ -260,7 +347,26 @@ def run_optimization_task(task_id, polygon, origin, angle, opt_params, method, *
             items_to_commit = []
             BATCH_SIZE = 50  # 每50条结果提交一次数据库
 
+            last_signal_check = time.time()
+
             while opt_thread.is_alive() or not result_queue.empty() or not progress_queue.empty():
+                # 新增：检查文件系统信号
+                current_time = time.time()
+                if current_time - last_signal_check > 1.0: # 每秒检查一次
+                    if os.path.exists(stop_signal_file):
+                        logger.warning(f"Stop signal file found for task {task_id}. Triggering stop.")
+                        with tasks_lock:
+                            if task_id in tasks:
+                                tasks[task_id]['stop_requested'] = True
+                                if tasks[task_id].get('stop_event'):
+                                    tasks[task_id]['stop_event'].set()
+                        # 删除信号文件，避免重复触发
+                        try:
+                            os.remove(stop_signal_file)
+                        except OSError as e:
+                            logger.error(f"Error removing signal file {stop_signal_file}: {e}")
+                    last_signal_check = current_time
+
                 # 处理进度更新队列
                 progress_updated = False
                 try:
@@ -269,9 +375,22 @@ def run_optimization_task(task_id, polygon, origin, angle, opt_params, method, *
                         task = OptimizationTask.query.get(task_id)
                         if task:
                             task.status = 'running'
-                            task.progress = (progress_info['completed'] / progress_info['total']) * 100 if progress_info['total'] > 0 else 0
-                            task.message = f"进度: {progress_info['completed']}/{progress_info['total']}"
+                            
+                            # 更新总进度
+                            task.progress = (progress_info['overall_progress'] / progress_info['total_params']) * 100 if progress_info['total_params'] > 0 else 0
+                            
+                            # 更新阶段性进度
+                            task.stage = progress_info.get('stage', 'unknown')
+                            task.stage_progress = progress_info.get('stage_progress', 0) * 100
+                            
+                            # 更新最佳分数
                             task.current_best_score = progress_info['best_score']
+                            
+                            # 更新用户友好的消息
+                            stage_map = {'scanline': '1/2: 网格生成', 'clipping': '2/2: 边缘裁切'}
+                            stage_name = stage_map.get(task.stage, '初始化')
+                            task.message = f"阶段 {stage_name} ({task.stage_progress:.0f}%)"
+                            
                             progress_updated = True
                 except queue.Empty:
                     pass
@@ -344,12 +463,12 @@ def run_optimization_task(task_id, polygon, origin, angle, opt_params, method, *
                     (polygon_ucs, shapely_polygon, best_params_dict, eval_weights, origin_wcs, angle_wcs)
                 )
 
-                # 从 re_eval_result 中提取完整的 metrics 和 layout_summary
-                re_eval_metrics = re_eval_result['metrics']
+                # 从 re_eval_result 中提取原始的 metrics 对象用于报告
+                re_eval_metrics_obj = re_eval_result['metrics_obj']
                 re_eval_layout_summary = re_eval_result['layout_summary']
-
+ 
                 task.best_params_json = json.dumps(best_params_dict)
-                task.final_report = generate_evaluation_report(re_eval_metrics, f"Web API 优化结果 ({method})")
+                task.final_report = generate_evaluation_report(re_eval_metrics_obj, f"Web API 优化结果 ({method})")
                 # 可以在这里存储 re_eval_layout_summary 到 task 表的某个字段，如果需要的话
 
             task.status = 'completed'
@@ -386,10 +505,12 @@ def start_optimization():
     """启动异步铺装优化"""
     try:
         data = request.get_json()
-        required_fields = ['polygon', 'tile_preset'] # 移除 'weight_preset'
-        for field in required_fields:
-            if field not in data:
-                return jsonify({'success': False, 'error': f'缺少必需参数: {field}'}), 400
+        if not data or 'polygon' not in data:
+            return jsonify({'success': False, 'error': '缺少必需参数: polygon'}), 400
+
+        # 如果前端没有提供 tile_preset，则使用默认值以提高容错性
+        tile_preset = data.get('tile_preset', '300x600')
+        print(f"[BACKEND] Using tile_preset: {tile_preset} (defaulted if not provided)")
         
         # 从前端接收到的数据单位是米，转换为厘米进行内部计算
         polygon_m = data['polygon']
@@ -442,21 +563,27 @@ def start_optimization():
         # 然后用我们从数据库或静态配置中得到的真实尺寸覆盖它。
         dummy_static_preset = next(iter(static_tile_presets)) # 获取任意一个静态预设作为虚拟值
 
-        if optimization_preset == 'custom' and custom_params:
-            opt_params = get_optimization_params(
-                preset_name='标准',
-                tile_preset=dummy_static_preset,
-                custom_params=custom_params
-            )
-            print(f"[BACKEND] Using custom optimization parameters: {custom_params}")
-        else:
-            opt_params = get_optimization_params(
-                preset_name=optimization_preset,
-                tile_preset=dummy_static_preset
-            )
-            print(f"[BACKEND] Using preset optimization level: {optimization_preset}")
+        # 4. 根据优化模式获取基础参数
+        opt_params = get_optimization_params(
+            preset_name=optimization_preset if optimization_preset != 'custom' else '标准',
+            tile_preset=dummy_static_preset
+        )
+        logger.info(f"Using base optimization level: {optimization_preset}")
 
-        # 5. 覆盖真实的砖块尺寸、评估权重和砖缝设置
+        # 5. 应用自定义参数
+        if custom_params:
+            for key, value in custom_params.items():
+                if hasattr(opt_params, key):
+                    setattr(opt_params, key, value)
+            logger.info(f"Applied custom parameters: {custom_params}")
+
+        # 6. 显式处理 clip_engine，使其可以独立于 custom_params 传递
+        clip_engine = data.get('clip_engine')
+        if clip_engine:
+            opt_params.clip_engine = clip_engine
+            logger.info(f"Overriding clip_engine with direct parameter: '{clip_engine}'")
+
+        # 6. 覆盖真实的砖块尺寸、评估权重和砖缝设置
         opt_params.tile_width = tile_width_cm
         opt_params.tile_height = tile_height_cm
         opt_params.eval_weights = weight_presets[weight_preset]
@@ -466,19 +593,41 @@ def start_optimization():
         if gap_mode == 'range':
             opt_params.gap_min = data.get('gap_min', 0.5)
             opt_params.gap_max = data.get('gap_max', 2.0)
-            print(f"[BACKEND] Using gap range: {opt_params.gap_min}cm to {opt_params.gap_max}cm")
+            logger.info(f"Using gap range: {opt_params.gap_min}cm to {opt_params.gap_max}cm")
         else: # fixed mode
             fixed_gap = data.get('gap', 1.0)
             opt_params.gap_min = fixed_gap
             opt_params.gap_max = fixed_gap
-            print(f"[BACKEND] Using fixed gap: {fixed_gap}cm")
+            logger.info(f"Using fixed gap: {fixed_gap}cm")
 
-        print(f"[BACKEND] Using tile size (WxH cm): {tile_width_cm}x{tile_height_cm}")
+        logger.info(f"Using tile size (WxH cm): {tile_width_cm}x{tile_height_cm}")
+        
+        # 修正参数处理逻辑
+        # 1. `method` 严格遵循用户的UI选择
+        method = data.get('method', 'grid')
+        
+        # 2. `kwargs` 用于存放方法特定的参数
         kwargs = {}
+        
+        # 3. 如果方法是 'random'，则从预设中获取 `num_samples`
         if method == 'random':
-            kwargs['num_samples'] = max_iterations
+            # 需要从 presets.py 中获取预设字典
+            from tile_optimizer.tileopt.presets import SCENARIO_PRESETS
+            preset_key = optimization_preset if optimization_preset != 'custom' else '标准'
+            preset_values = SCENARIO_PRESETS.get(preset_key, {})
+            # 如果用户选择了自定义模式，但方法是随机，则使用一个合理的默认值
+            kwargs['num_samples'] = preset_values.get('num_samples', 2000)
+
         task_id = str(uuid.uuid4())
         
+        # 新增：确保信号目录存在，并清理旧的信号文件
+        signal_dir = os.path.join(app.instance_path, 'signals')
+        os.makedirs(signal_dir, exist_ok=True)
+        stop_signal_file = os.path.join(signal_dir, f"{task_id}.stop")
+        if os.path.exists(stop_signal_file):
+            os.remove(stop_signal_file)
+            logger.info(f"Removed stale signal file for new task: {stop_signal_file}")
+
         # 1. 在数据库中创建任务
         new_task = OptimizationTask(
             id=task_id,
@@ -488,9 +637,12 @@ def start_optimization():
         db.session.add(new_task)
         db.session.commit()
 
-        # 2. 在内存中设置一个简单的标志用于快速取消
+        # 2. 在内存中设置停止事件和标志
         with tasks_lock:
-            tasks[task_id] = {'stop_requested': False}
+            tasks[task_id] = {
+                'stop_requested': False,
+                'stop_event': mp.Event() # 为每个任务创建一个独立的停止事件
+            }
         
         thread = Thread(target=run_optimization_task, args=(task_id, polygon_cm, origin, angle, opt_params, method), kwargs=kwargs)
         thread.daemon = True
@@ -640,16 +792,23 @@ def stop_optimization(task_id):
             'error': f'任务当前状态为 {db_task.status}，无法取消'
         }), 400
 
-    # 3. 在内存中设置停止标志，以通知正在运行的线程
+    # 3. 在内存中设置停止标志和事件
     with tasks_lock:
-        # 任务可能已经完成并从内存字典中移除，但数据库状态尚未刷新
-        # 检查任务是否存在于内存字典中
         if task_id in tasks:
+            # 快乐路径：任务在内存中，直接设置事件
             tasks[task_id]['stop_requested'] = True
+            if tasks[task_id].get('stop_event'):
+                tasks[task_id]['stop_event'].set() # 触发事件
+            logger.info(f"Stop event set in memory for task {task_id}.")
         else:
-            # 如果任务不在内存中，可能它已经结束（成功、失败或已取消）
-            # 数据库的状态检查是主要的，这里只打印一个日志
-            print(f"Warning: Task {task_id} not found in memory for cancellation signal. It might have already terminated.")
+            # 恢复路径：任务不在内存中（可能服务已重启），创建信号文件
+            logger.warning(f"Task {task_id} not in memory. Creating stop signal file.")
+            signal_dir = os.path.join(app.instance_path, 'signals')
+            os.makedirs(signal_dir, exist_ok=True)
+            stop_signal_file = os.path.join(signal_dir, f"{task_id}.stop")
+            with open(stop_signal_file, 'w') as f:
+                f.write('stop')
+            logger.info(f"Stop signal file created: {stop_signal_file}")
 
     # 4. 更新数据库中的状态，以便UI可以立即反映“正在取消”
     db_task.status = 'cancelling'
@@ -1054,6 +1213,13 @@ def get_result_layout():
         print(f"[DEBUG] get_result_layout: Received item_id: {item_id}")
         print(f"[DEBUG] get_result_layout: Loaded params: {params}")
 
+        # 2.1. 允许在重新生成布局时覆盖裁切引擎
+        # 这对于调试和比较不同引擎对同一结果的影响非常有用
+        requested_engine = data.get('clip_engine')
+        if requested_engine:
+            params['clip_engine'] = requested_engine
+            print(f"[DEBUG] get_result_layout: Overriding clip_engine to '{requested_engine}' for re-generation.")
+
         # 3. 调用核心函数重新生成布局
         min_x, min_y, _, _ = polygon_bounds(polygon)
         origin = (min_x, min_y)
@@ -1086,6 +1252,11 @@ def init_db_command():
     print('Initialized the database.')
 
 if __name__ == '__main__':
+    # 在应用启动时，确保所有数据库表都已创建
+    with app.app_context():
+        db.create_all()
+        print("Database tables checked/created.")
+
     print("砖块铺装优化系统 Web API 服务器启动中...")
     print(f"上传目录: {UPLOAD_FOLDER}")
     print("API 接口:")
