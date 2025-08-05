@@ -82,8 +82,8 @@ class AutoCADConnection:
                 # 旧架构的操作仍然需要 manager 实例作为第一个参数
                 new_style_commands = {
                     'set_active_document', 'get_active_selection',
-                    'get_polyline_coordinates', 'draw_polygon', 'create_layer',
-                    'create_new_document', 'save_document',
+                    'get_polyline_coordinates', 'get_polyline_coordinates_enhanced',
+                    'draw_polygon', 'create_layer', 'create_new_document', 'save_document',
                     'add_points', 'delete_points_in_polyline', 'regen',
                     'set_variable', 'zoom_extents', 'translate_points',
                     'is_connected', 'get_documents', 'tessellate_object',
@@ -308,12 +308,65 @@ class AutoCADConnection:
             return []
  
     def get_polyline_coordinates(self, object_id: int) -> list:
-        """获取多段线的顶点坐标"""
+        """获取多段线的顶点坐标（仅顶点，不处理圆弧段）"""
         try:
             return self.execute_command('get_polyline_coordinates', object_id=object_id, prog_id=self._current_prog_id)
         except Exception as e:
             print(f"[GET COORDS ERROR] 获取多段线坐标失败: {str(e)}")
             return []
+
+    def get_polyline_coordinates_enhanced(self, object_id: int, max_angle_deg: float = 10.0, max_length: float = 100.0) -> dict:
+        """增强版多段线坐标提取，支持圆弧段展开
+        
+        Args:
+            object_id: AutoCAD 对象ID
+            max_angle_deg: 圆弧分段的最大角度（度），默认10度
+            max_length: 圆弧分段的最大弦长，默认100单位
+        
+        Returns:
+            Dict containing:
+            - success: bool, 操作是否成功
+            - data: List[List[float]], 完整的几何点列表
+            - metadata: Dict, 包含原始顶点数、总点数、圆弧段数等信息
+            - error: str, 错误信息（如果失败）
+        """
+        try:
+            return self.execute_command(
+                'get_polyline_coordinates_enhanced',
+                object_id=object_id,
+                max_angle_deg=max_angle_deg,
+                max_length=max_length,
+                prog_id=self._current_prog_id
+            )
+        except Exception as e:
+            print(f"[GET COORDS ENHANCED ERROR] 增强版多段线坐标提取失败: {str(e)}")
+            return {'success': False, 'error': str(e)}
+
+    def get_polyline_bulge_data(self, object_id: int) -> dict:
+        """获取多段线的完整bulge数据（为OCC真实曲线构建提供原始数据）
+        
+        Args:
+            object_id: AutoCAD 对象ID
+        
+        Returns:
+            Dict containing:
+            - success: bool, 操作是否成功
+            - vertices: List[Tuple[float, float, float]], 顶点坐标列表
+            - bulges: List[float], 每个段的bulge值
+            - closed: bool, 多段线是否封闭
+            - layer: str, 图层名称
+            - metadata: Dict, 额外的几何信息
+            - error: str, 错误信息（如果失败）
+        """
+        try:
+            return self.execute_command(
+                'get_polyline_bulge_data',
+                object_id=object_id,
+                prog_id=self._current_prog_id
+            )
+        except Exception as e:
+            print(f"[GET BULGE DATA ERROR] 获取bulge数据失败: {str(e)}")
+            return {'success': False, 'error': str(e)}
  
     def tessellate_object(self, object_id: int, max_angle_deg: float = 10.0, max_length: float = 100.0) -> dict:
         """获取指定ID对象的离散化顶点坐标"""

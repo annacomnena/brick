@@ -4,7 +4,7 @@
 提供 RESTful API 接口，支持前端调用后端优化算法
 """
 
-from flask import Flask, request, jsonify, send_file
+from flask import Flask, request, jsonify, send_file, after_this_request
 from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
 import json
@@ -964,6 +964,8 @@ def get_autocad_selection():
         data = request.get_json() or {}
         max_angle_deg = float(data.get('max_angle_deg', 10.0))
         max_length = float(data.get('max_length', 100.0))
+        # 新增：可选几何返回模式（"tessellated" | "bulge"），默认与旧逻辑保持一致
+        geometry_mode = data.get('geometry_mode', 'tessellated')
         selection_result = conn.get_active_selection()
         if not selection_result.get('success'):
             return jsonify({
@@ -978,29 +980,65 @@ def get_autocad_selection():
         object_id = selected_obj.get('object_id')
         if not object_id:
              return jsonify({'success': False, 'error': '选择的对象无效或没有ObjectID'}), 400
-        coords_result = conn.tessellate_object(
-            object_id=object_id, max_angle_deg=max_angle_deg, max_length=max_length
-        )
-        if not coords_result.get('success'):
+        # 根据几何返回模式分支
+        if geometry_mode == 'bulge':
+            # 直接从AutoCAD获取多段线顶点与bulge数据
+            bulge_result = conn.get_polyline_bulge_data(object_id=object_id)
+            if not bulge_result.get('success'):
+                return jsonify({
+                    'success': False,
+                    'error': bulge_result.get('error', '无法获取多段线的顶点与弧信息'),
+                    'details': bulge_result.get('details')
+                }), 400
+
+            poly_data = bulge_result.get('data', {})
+            vertices = poly_data.get('vertices')
+            bulges = poly_data.get('bulges')
+            is_closed = poly_data.get('closed') or poly_data.get('is_closed')
+
+            if not vertices:
+                 return jsonify({'success': False, 'error': '获取到的多段线顶点为空'}), 400
+
+            selected_obj['vertex_count'] = len(vertices)
+            selected_obj['geometry_mode'] = 'bulge'
+
             return jsonify({
-                'success': False, 'error': coords_result.get('error', '无法获取选中几何体的顶点'),
-                'details': coords_result.get('details')
-            }), 400
-        tessellation_data = coords_result.get('data', {})
-        coordinates = tessellation_data.get('vertices')
-        stats = tessellation_data.get('stats')
-        if not coordinates:
-             return jsonify({'success': False, 'error': '获取到的顶点为空'}), 400
-        selected_obj['vertex_count'] = len(coordinates)
-        if stats:
-            selected_obj['tessellation_stats'] = stats
-        return jsonify({
-            'success': True,
-            'data': {
-                'polygon': coordinates,
-                'info': selected_obj
-            }
-        })
+                'success': True,
+                'data': {
+                    'polyline': {
+                        'vertices': vertices,
+                        'bulges': bulges,
+                        'is_closed': bool(is_closed),
+                    },
+                    'info': selected_obj
+                }
+            })
+        else:
+            # 默认：保留原有的三角剖分/折线化返回
+            coords_result = conn.tessellate_object(
+                object_id=object_id, max_angle_deg=max_angle_deg, max_length=max_length
+            )
+            if not coords_result.get('success'):
+                return jsonify({
+                    'success': False, 'error': coords_result.get('error', '无法获取选中几何体的顶点'),
+                    'details': coords_result.get('details')
+                }), 400
+            tessellation_data = coords_result.get('data', {})
+            coordinates = tessellation_data.get('vertices')
+            stats = tessellation_data.get('stats')
+            if not coordinates:
+                 return jsonify({'success': False, 'error': '获取到的顶点为空'}), 400
+            selected_obj['vertex_count'] = len(coordinates)
+            selected_obj['geometry_mode'] = 'tessellated'
+            if stats:
+                selected_obj['tessellation_stats'] = stats
+            return jsonify({
+                'success': True,
+                'data': {
+                    'polygon': coordinates,
+                    'info': selected_obj
+                }
+            })
     except Exception as e:
         print(f"[API ERROR] Failed to get selection: {e}")
         import traceback
@@ -1065,8 +1103,13 @@ def draw_layout_in_cad():
 
 @app.route('/api/export/dxf', methods=['POST'])
 def export_to_dxf():
-    """根据单个结果项的ID，即时生成其布局并导出为DXF文件。"""
+    """
+    根据单个结果项的ID，即时生成其布局并导出为DXF文件。
+    使用 after_this_request 确保在文件发送完成后再清理临时文件。
+    """
     import numpy as np
+    
+    temp_file_path = None
     try:
         data = request.get_json()
         item_id = data.get('result_item_id')
@@ -1086,33 +1129,55 @@ def export_to_dxf():
         min_x, min_y, _, _ = polygon_bounds(polygon_cm)
         origin = (min_x, min_y)
         angle = 0.0
-        print(f"[DEBUG] export_to_dxf: Original polygon_cm: {polygon_cm[:2]}...") # 打印前两个点
-        print(f"[DEBUG] export_to_dxf: Calculated origin for UCS: {origin}, angle: {angle}")
         polygon_ucs = wcs_to_ucs_np(np.array(polygon_cm), origin, angle).tolist()
-        print(f"[DEBUG] export_to_dxf: polygon_ucs (first 2 points): {polygon_ucs[:2]}...")
         shapely_polygon = ShapelyPolygon(polygon_ucs)
-        # 直接调用 simulate_layout 来获取完整的 TileLayout 对象
         layout = simulate_layout(polygon_ucs, params, shapely_polygon, origin=origin, angle_wcs=angle)
-        print(f"[DEBUG] export_to_dxf: Layout origin: {layout.origin}, Layout angle: {layout.angle}")
 
-        # 3. 使用独立的导出函数生成DXF文件
-        with tempfile.NamedTemporaryFile(suffix=".dxf", delete=False, mode='w') as tmp:
-            output_path = tmp.name
+        # 3. 使用安全的 NamedTemporaryFile 创建临时文件
+        # delete=False 确保在 with 语句块结束后文件不会被自动删除
+        with tempfile.NamedTemporaryFile(suffix=".dxf", delete=False) as temp_f:
+            temp_file_path = temp_f.name
+        
+        logger.debug(f"Attempting to export DXF to temporary file: {temp_file_path}")
 
-        if cad_interface_module.export_layout_to_dxf(layout, polygon_ucs, output_path):
-            # 4. 发送文件并随后清理
+        # 4. 使用独立的导出函数生成DXF文件
+        if cad_interface_module.export_layout_to_dxf(layout, polygon_ucs, temp_file_path):
+            
+            # 5. 注册一个在请求结束后执行的清理函数
+            @after_this_request
+            def cleanup(response):
+                try:
+                    if temp_file_path and os.path.exists(temp_file_path):
+                        os.remove(temp_file_path)
+                        logger.info(f"Successfully removed temporary DXF file: {temp_file_path}")
+                except OSError as e:
+                    logger.error(f"Error removing temporary DXF file {temp_file_path}: {e}")
+                return response
+
+            # 6. 发送文件
+            logger.info(f"Sending DXF file {temp_file_path} to client.")
             return send_file(
-                output_path,
+                temp_file_path,
                 mimetype='application/vnd.dxf',
                 as_attachment=True,
                 download_name=f"layout_result_{item_id}.dxf"
             )
         else:
+            logger.error(f"Failed to generate DXF file at {temp_file_path}")
+            # 如果生成失败，也要清理临时文件
+            if temp_file_path and os.path.exists(temp_file_path):
+                os.remove(temp_file_path)
             return jsonify({'success': False, 'error': '在服务器端生成DXF文件失败'}), 500
 
     except Exception as e:
+        # 如果在文件发送前发生异常，也需要确保清理临时文件
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.remove(temp_file_path)
+            logger.warning(f"Removed temporary file {temp_file_path} due to an exception.")
+        
         import traceback
         traceback.print_exc()
+        logger.error(f"An exception occurred during DXF export: {e}", exc_info=True)
         return jsonify({'success': False, 'error': f'导出DXF文件时发生服务器内部错误: {str(e)}'}), 500
 
 
