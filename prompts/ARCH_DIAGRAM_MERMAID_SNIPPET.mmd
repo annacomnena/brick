@@ -1,0 +1,55 @@
+%% 通用架构图 Mermaid 片段（占位示例，可直接复制修改）
+%% 说明：请根据你的项目替换节点名称/关系/注释。可作为 C4 L1/L2/L3 的基础草图。
+
+flowchart LR
+  %% 外部系统 / 用户
+  EXT[External Systems / Users]
+
+  %% 入口（如 API Gateway / Edge / Ingress）
+  GW[Gateway / Edge / Ingress]
+
+  %% 后端聚合层（可选）
+  BE[Backend / Application Layer]
+
+  %% 核心服务（按组件或微服务拆分）
+  SVC1[Service A\n(Example: Domain/Algorithm)]
+  SVC2[Service B\n(Example: Data Access / Integration)]
+
+  %% 存储与基础设施
+  DB[(Database)]
+  CACHE[(Cache / KV)]
+  QUEUE[(Queue / Stream)]
+  FS[(File Storage / Object Store)]
+
+  %% 前端 / 客户端
+  FE[Frontend / UI]
+
+  %% 关系（示例）
+  EXT -->|HTTP/HTTPS| GW
+  GW -->|Route/Auth/Rate Limit| BE
+  BE -->|RPC/HTTP/Event| SVC1
+  BE -->|RPC/HTTP/Event| SVC2
+
+  SVC1 --> DB
+  SVC1 --> CACHE
+  SVC2 --> QUEUE
+  SVC2 --> FS
+
+  BE --> FE
+  FE -->|control/preview| BE
+
+  %% 数据/控制流示例（可按需标注关键路径）
+  classDef flow fill:#eef,stroke:#66f,stroke-width:1px,color:#000;
+  classDef infra fill:#efe,stroke:#393,stroke-width:1px,color:#000;
+  classDef ext fill:#fee,stroke:#933,stroke-width:1px,color:#000;
+
+  class EXT ext;
+  class GW,BE,SVC1,SVC2,FE flow;
+  class DB,CACHE,QUEUE,FS infra;
+
+  %% 可选：在下方添加注释，说明关键参数、错误/取消传播、幂等性、重试策略等
+  %% Notes:
+  %% - Authentication at GW, authorization at BE/SVCs
+  %% - Error/Cancel propagation from FE -> BE -> SVCs
+  %% - Idempotency keys for retriable requests
+  %% - Observability: logs/metrics/traces emitted from BE/SVCs

@@ -1,0 +1,53 @@
+{
+  "success": true,
+  "data": {
+    "vertices": [
+      [
+        84.7320398920856,
+        43.18341630742361,
+        0.0
+      ],
+      [
+        120.33091906558548,
+        239.6602805602124,
+        0.0
+      ],
+      [
+        1538.0949198148883,
+        213.36023384077998,
+        0.0
+      ],
+      [
+        1202.2272368535196,
+        13.78925636517306,
+        0.0
+      ],
+      [
+        84.7320398920856,
+        43.18341630742361,
+        0.0
+      ]
+    ],
+    "bulges": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "closed": true,
+    "layer": "0",
+    "color": 256,
+    "linetype": "ByLayer",
+    "metadata": {
+      "vertex_count": 5,
+      "segment_count": 5,
+      "arc_segment_count": 0,
+      "straight_segment_count": 5,
+      "object_name": "AcDbPolyline",
+      "has_arcs": false,
+      "approximate_total_length": 3126.2516270847163
+    }
+  },
+  "error": ""
+}

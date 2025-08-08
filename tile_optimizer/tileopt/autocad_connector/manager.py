@@ -83,6 +83,7 @@ class AutoCADConnection:
                 new_style_commands = {
                     'set_active_document', 'get_active_selection',
                     'get_polyline_coordinates', 'get_polyline_coordinates_enhanced',
+                    'get_polyline_bulge_data',
                     'draw_polygon', 'create_layer', 'create_new_document', 'save_document',
                     'add_points', 'delete_points_in_polyline', 'regen',
                     'set_variable', 'zoom_extents', 'translate_points',
@@ -298,22 +299,28 @@ class AutoCADConnection:
             print(f"[GET UCS ERROR] 获取UCS参数失败: {str(e)}")
             return None
 
-    def get_active_selection(self) -> list:
-        """获取当前选择集中的多段线信息"""
+    def get_active_selection(self) -> dict:
+        """获取当前选择集中的多段线信息（统一返回dict）"""
         try:
             # 确保将会话ProgID传递给get_active_selection操作
-            return self.execute_command('get_active_selection', prog_id=self._current_prog_id)
+            result = self.execute_command('get_active_selection', prog_id=self._current_prog_id)
+            if result is None:
+                return {'success': False, 'error': "获取选择集超时"}
+            return result
         except Exception as e:
             print(f"[GET SELECTION ERROR] 获取选择集失败: {str(e)}")
-            return []
+            return {'success': False, 'error': str(e)}
  
-    def get_polyline_coordinates(self, object_id: int) -> list:
-        """获取多段线的顶点坐标（仅顶点，不处理圆弧段）"""
+    def get_polyline_coordinates(self, object_id: int) -> dict:
+        """获取多段线的顶点坐标（仅顶点，不处理圆弧段），统一返回dict"""
         try:
-            return self.execute_command('get_polyline_coordinates', object_id=object_id, prog_id=self._current_prog_id)
+            result = self.execute_command('get_polyline_coordinates', object_id=object_id, prog_id=self._current_prog_id)
+            if result is None:
+                return {'success': False, 'error': '获取多段线坐标超时'}
+            return result
         except Exception as e:
             print(f"[GET COORDS ERROR] 获取多段线坐标失败: {str(e)}")
-            return []
+            return {'success': False, 'error': str(e)}
 
     def get_polyline_coordinates_enhanced(self, object_id: int, max_angle_deg: float = 10.0, max_length: float = 100.0) -> dict:
         """增强版多段线坐标提取，支持圆弧段展开

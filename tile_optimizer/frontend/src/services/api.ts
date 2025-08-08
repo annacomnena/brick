@@ -31,18 +31,38 @@ apiService.interceptors.response.use(
 );
 
 // 类型定义
+// --- 新增：离散化参数与弧段折线结构 ---
+export interface TessellationConfig {
+  max_angle_deg?: number; // 单位：度
+  max_length?: number; // 单位：米（与 polygon 相同）
+}
+
+export interface BulgePolyline {
+  vertices: number[][]; // [[x, y], ...] 单位：米
+  bulges: number[]; // 与顶点对应的 bulge 值
+  closed: boolean;
+}
+
 export interface OptimizationRequest {
-  polygon: number[][];
+  polygon: number[][]; // 兼容旧版：始终保留
   tile_preset: string;
   weight_preset: string;
   method: string;
   max_iterations?: number;
   optimization_preset?: string;
+  // 新增：引擎与输入几何类型
+  geometry_input?: 'polygon' | 'bulge';
+  polyline?: BulgePolyline; // 当 geometry_input = 'bulge' 时应提供
+  clip_engine?: string; // 显式指定几何引擎
+  // 新增：延迟离散化配置（供非OCC引擎使用）
+  tessellation?: TessellationConfig;
   custom_params?: {
     angle_steps?: number;
     offset_x_steps?: number;
     offset_y_steps?: number;
     gap_steps?: number;
+    // 兼容：之前将 clip_engine 放在 custom_params 的用法
+    clip_engine?: string;
   };
 }
 
@@ -154,6 +174,11 @@ export interface AutoCADStatusResult {
 }
 
 export interface GetSelectionParams {
+  // 新增：几何模式与预览离散化
+  geometry_mode?: 'polygon' | 'bulge';
+  preview_tessellate?: boolean;
+  engine?: string; // 可选：用于后端选择最合适的预览策略
+  // 离散化约束
   max_angle_deg?: number;
   max_length?: number;
 }
@@ -169,11 +194,17 @@ export interface TessellationStats {
 export interface AutoCADSelectionResult {
   success: boolean;
   data?: {
-    polygon: number[][];
+    // 新增：当以 bulge 模式获取时返回的原始几何
+    polyline?: BulgePolyline;
+    // 预览用折线（米，Y朝上），兼容旧字段名 polygon
+    preview_polygon?: number[][];
+    polygon?: number[][];
     info: {
       vertex_count: number;
       object_type: string;
       object_id: number;
+      closed?: boolean;
+      source?: string;
       tessellation_stats?: TessellationStats;
     };
   };

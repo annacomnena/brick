@@ -1,12 +1,16 @@
 import { create } from 'zustand';
+import { persist } from 'zustand/middleware';
 import {
   connectToAutoCAD as connectToAutoCADAPI,
   getAutoCADStatus,
   getAutoCADVersions,
   setActiveAutoCADDocument,
   getAutoCADSelection as getAutoCADSelectionAPI,
+  getGeometryEngine,
   AutoCADDocument,
-  AutoCADSelectionResult
+  AutoCADSelectionResult,
+  BulgePolyline,
+  GeometryEngineInfo,
 } from '../services/api';
 
 interface OptimizationResult {
@@ -59,6 +63,7 @@ interface AutoCADStatus {
 interface OptimizationStore {
   result: OptimizationResult | null;
   polygon: number[][];
+  bulgePolyline: BulgePolyline | null; // 新增：存储原始弧段几何
   taskId: string | null; // 新增：存储当前优化任务的ID
   
   // AutoCAD版本管理
@@ -73,9 +78,22 @@ interface OptimizationStore {
   activeDocument: string | null;
   selectionInfo: AutoCADSelectionResult | null; // 新增：存储选择操作的结果
   
-  // 智能离散化参数
+  // 预览离散化预设（替代数值输入）
+  previewTessPreset: 'draft' | 'normal' | 'high' | 'ultra';
+  setPreviewTessPreset: (p: 'draft' | 'normal' | 'high' | 'ultra') => void;
+  // 新增：数据获取模式（弧段/折线）
+  dataAcqMode: 'bulge' | 'tessellated';
+  setDataAcqMode: (mode: 'bulge' | 'tessellated') => void;
+  // 若有必要，保留数值参数（兼容旧逻辑，不在UI暴露）
   maxAngle: number;
   maxLength: number;
+
+  // 几何引擎（集中于面板设置）
+  geometryEngine: GeometryEngineInfo | null;
+  engineLoading: boolean;
+  selectedEngine: string;
+  fetchGeometryEngine: () => Promise<void>;
+  setSelectedEngine: (engine: string) => void;
 
   // 原有方法
   setResult: (result: OptimizationResult) => void;
@@ -95,9 +113,12 @@ interface OptimizationStore {
   clearAutoCADData: () => void;
 }
 
-export const useOptimizationStore = create<OptimizationStore>((set, get) => ({
+export const useOptimizationStore = create<OptimizationStore>()(
+  persist(
+    (set, get) => ({
   result: null,
   polygon: [],
+  bulgePolyline: null,
   taskId: null,
   
   // AutoCAD状态
@@ -112,9 +133,37 @@ export const useOptimizationStore = create<OptimizationStore>((set, get) => ({
   activeDocument: null,
   selectionInfo: null,
   
-  // 智能离散化参数默认值
+  // 预览离散化预设与默认值
+  previewTessPreset: 'normal',
+  setPreviewTessPreset: (p) => set({ previewTessPreset: p }),
+  // 新增：数据获取模式（默认弧段保真）
+  dataAcqMode: 'bulge',
+  setDataAcqMode: (mode) => set({ dataAcqMode: mode }),
+  // 兼容保留（不在UI暴露）
   maxAngle: 10,
   maxLength: 100,
+
+  // 几何引擎全局状态
+  geometryEngine: null,
+  engineLoading: false,
+  selectedEngine: '',
+  fetchGeometryEngine: async () => {
+    try {
+      set({ engineLoading: true });
+      const res = await getGeometryEngine();
+      if (res.success && res.data) {
+        const current = res.data.current_engine;
+        set({ geometryEngine: res.data, engineLoading: false, selectedEngine: get().selectedEngine || current });
+      } else {
+        set({ engineLoading: false });
+        console.error('获取几何引擎失败:', res.error);
+      }
+    } catch (e) {
+      set({ engineLoading: false });
+      console.error('获取几何引擎异常:', e);
+    }
+  },
+  setSelectedEngine: (engine: string) => set({ selectedEngine: engine }),
 
   // 原有方法
   setResult: (result) => set({ result }),
@@ -230,6 +279,8 @@ export const useOptimizationStore = create<OptimizationStore>((set, get) => ({
       documents: [],
       activeDocument: null,
       selectionInfo: null,
+      polygon: [],
+      bulgePolyline: null,
     });
   },
 
@@ -260,16 +311,49 @@ export const useOptimizationStore = create<OptimizationStore>((set, get) => ({
   getPolygonFromSelection: async () => {
     set({ selectionInfo: null }); // 开始获取前先清空旧信息
     try {
-      const { maxAngle, maxLength } = get(); // 从state中获取智能离散化参数
-      const response = await getAutoCADSelectionAPI({
-        max_angle_deg: maxAngle,
-        max_length: maxLength,
-      }); // 传递给API
+      const { previewTessPreset, selectedEngine, dataAcqMode } = get();
+      // 预设到数值的映射
+      const presetMap: Record<string, { max_angle_deg: number; max_length: number }> = {
+        draft: { max_angle_deg: 30.0, max_length: 50.0 },
+        normal: { max_angle_deg: 15.0, max_length: 20.0 },
+        high: { max_angle_deg: 5.0, max_length: 5.0 },
+        ultra: { max_angle_deg: 1.0, max_length: 1.0 },
+      };
+      const preset = presetMap[previewTessPreset] || presetMap.normal;
+      // 根据数据获取模式构造参数
+      const params = dataAcqMode === 'bulge'
+        ? {
+            geometry_mode: 'bulge' as const,
+            preview_tessellate: true,
+            engine: selectedEngine,
+            tessellation_quality: previewTessPreset,
+            max_angle_deg: preset.max_angle_deg,
+            max_length: preset.max_length,
+          }
+        : {
+            geometry_mode: 'tessellated' as const,
+            preview_tessellate: false,
+            engine: selectedEngine,
+            tessellation_quality: previewTessPreset,
+            // 直接折线模式通常忽略下列参数，但为保持契约一致性可一并传递
+            max_angle_deg: preset.max_angle_deg,
+            max_length: preset.max_length,
+          };
+      const response = await getAutoCADSelectionAPI(params);
       set({ selectionInfo: response }); // 存储完整的返回结果，包括成功或失败信息
 
-      if (response.success && response.data?.polygon) {
-        // 如果成功，用获取到的多边形更新主多边形状态
-        set({ polygon: response.data.polygon });
+      if (response.success && response.data) {
+        // 优先使用预览折线（兼容字段名 preview_polygon/polygon）
+        const preview = response.data.preview_polygon || response.data.polygon;
+        if (preview && preview.length > 0) {
+          set({ polygon: preview });
+        }
+        // 存储弧段几何
+        if (response.data.polyline) {
+          set({ bulgePolyline: response.data.polyline });
+        } else {
+          set({ bulgePolyline: null });
+        }
       }
     } catch (error: any) {
       console.error('从AutoCAD获取选择区域失败:', error);
@@ -278,11 +362,23 @@ export const useOptimizationStore = create<OptimizationStore>((set, get) => ({
         selectionInfo: {
           success: false,
           error: error.message || '发生未知网络错误'
-        }
+        },
+        bulgePolyline: null,
       });
     }
   },
 
   setMaxAngle: (angle) => set({ maxAngle: angle }),
   setMaxLength: (length) => set({ maxLength: length }),
-}));
+    }),
+    {
+      name: 'optimization-store',
+      // 仅持久化与全局参数入口相关的字段
+      partialize: (state) => ({
+        selectedEngine: state.selectedEngine,
+        previewTessPreset: state.previewTessPreset,
+        dataAcqMode: state.dataAcqMode,
+      }),
+    }
+  )
+);

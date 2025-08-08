@@ -195,20 +195,31 @@ class CADInterface:
 
             # 获取当前选择集中的多段线信息
             print("[CAD_INTERFACE DEBUG] 正在获取AutoCAD当前选择集...")
-            selection_info = self.acad_conn.get_active_selection()
-            print(f"[CAD_INTERFACE DEBUG] 选择集结果: {selection_info}")
+            selection_result = self.acad_conn.get_active_selection()
+            print(f"[CAD_INTERFACE DEBUG] 选择集结果: {selection_result}")
 
-            if not selection_info:
-                error_msg = '请在AutoCAD中选择一个闭合的多段线'
+            # 适配新返回契约：{'success': bool, 'data': [...], 'message'?: str}
+            if not selection_result or not isinstance(selection_result, dict):
+                error_msg = '获取选择集失败：未知返回格式'
+                print(f"[CAD_INTERFACE DEBUG] {error_msg}: {selection_result}")
+                return {'success': False, 'error': error_msg, 'details': selection_result}
+
+            if not selection_result.get('success', False):
+                error_msg = selection_result.get('error') or selection_result.get('message') or '获取选择集失败'
+                return {'success': False, 'error': error_msg, 'details': selection_result}
+
+            selection_list = selection_result.get('data', []) or []
+            if not selection_list:
+                error_msg = selection_result.get('message', '请在AutoCAD中选择一个闭合的多段线')
                 print(f"[CAD_INTERFACE DEBUG] {error_msg}")
                 return {'success': False, 'error': error_msg}
 
-            if len(selection_info) > 1:
-                error_msg = f'请只选择一个多段线，当前选择了{len(selection_info)}个对象'
+            if len(selection_list) > 1:
+                error_msg = f"请只选择一个多段线，当前选择了{len(selection_list)}个对象"
                 print(f"[CAD_INTERFACE DEBUG] {error_msg}")
                 return {'success': False, 'error': error_msg}
 
-            polyline_info = selection_info[0]
+            polyline_info = selection_list[0]
 
             # 检查是否为闭合多段线
             if not polyline_info.get('closed', False):
@@ -219,7 +230,17 @@ class CADInterface:
             # 获取多段线的顶点坐标
             object_id = polyline_info['object_id']
             print(f"[CAD_INTERFACE DEBUG] 正在获取ObjectID {object_id} 的顶点坐标...")
-            coordinates = self.acad_conn.get_polyline_coordinates(object_id)
+            coords_result = self.acad_conn.get_polyline_coordinates(object_id)
+
+            # 兼容旧返回（直接list）与新返回（dict）
+            if isinstance(coords_result, dict):
+                if not coords_result.get('success', False):
+                    error_msg = coords_result.get('error', '无法获取多段线的顶点坐标')
+                    print(f"[CAD_INTERFACE DEBUG] {error_msg}: {coords_result}")
+                    return {'success': False, 'error': error_msg, 'details': coords_result}
+                coordinates = coords_result.get('data', []) or []
+            else:
+                coordinates = coords_result or []
 
             if not coordinates:
                 error_msg = '无法获取多段线的顶点坐标'

@@ -63,7 +63,15 @@ class AutoCADOCCBridge:
         try:
             if method == "basic":
                 # Traditional method: only vertices, straight lines
-                coords = self.autocad_manager.get_polyline_coordinates(object_id)
+                coords_res = self.autocad_manager.get_polyline_coordinates(object_id)
+                # 兼容新旧返回：优先dict{'success','data'}，否则退回list
+                if isinstance(coords_res, dict):
+                    if not coords_res.get("success", False):
+                        results["error"] = coords_res.get("error", "获取多段线坐标失败")
+                        return results
+                    coords = coords_res.get("data", []) or []
+                else:
+                    coords = coords_res or []
                 results["metadata"]["original_vertices"] = len(coords)
                 results["metadata"]["total_points"] = len(coords)
                 results["metadata"]["arc_segments"] = 0

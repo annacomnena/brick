@@ -1,9 +1,9 @@
 import React, { useState, useRef, useEffect } from 'react';
-import { Card, Row, Col, Form, Select, Button, message, Progress, Typography, Space, Divider, InputNumber, Descriptions, Modal, Input, Radio, Tag } from 'antd';
+import { Card, Row, Col, Form, Select, Button, message, Progress, Typography, Space, Divider, InputNumber, Modal, Input, Tag } from 'antd';
 import { Stage, Layer, Line, Circle } from 'react-konva';
 import { PlayCircleOutlined, ClearOutlined, StopOutlined, SaveOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
-import { startOptimization, getOptimizationStatus, getOptimizationResult, stopOptimization, getPresets, saveTilePreset, getGeometryEngine, GeometryEngineInfo } from '../services/api';
+import { startOptimization, getOptimizationStatus, getOptimizationResult, stopOptimization, getPresets, saveTilePreset } from '../services/api';
 import { useOptimizationStore } from '../stores/optimizationStore';
 import HelpTooltip from '../components/HelpTooltip';
 import { optimizePageHelp } from '../config/helpContent';
@@ -44,7 +44,7 @@ const OptimizePage: React.FC = () => {
     gap_steps: 3
   });
   
-  const { setResult, polygon: storePolygon, setTaskId } = useOptimizationStore();
+  const { setResult, polygon: storePolygon, setTaskId, bulgePolyline, selectedEngine, previewTessPreset, geometryEngine, fetchGeometryEngine, dataAcqMode } = useOptimizationStore();
   
   // --- 新增状态，用于存储从API获取的预设 ---
   const [tilePresets, setTilePresets] = useState<any>({});
@@ -53,10 +53,13 @@ const OptimizePage: React.FC = () => {
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [newPresetName, setNewPresetName] = useState('');
   
-  // --- 几何引擎状态 ---
-  const [geometryEngine, setGeometryEngine] = useState<GeometryEngineInfo | null>(null);
-  const [engineLoading, setEngineLoading] = useState(true);
-  const [selectedEngine, setSelectedEngine] = useState<string>('');
+  // 离散化质量预设映射（读取自全局store的preset键）
+  const tessellationPresets: Record<string, { max_angle_deg: number; max_length: number }> = {
+    draft: { max_angle_deg: 3.0, max_length: 10.0 },
+    normal: { max_angle_deg: 1.0, max_length: 2.0 },
+    high: { max_angle_deg: 0.5, max_length: 1.0 },
+    ultra: { max_angle_deg: 0.1, max_length: 0.2 },
+  };
 
   // 动态设置画布尺寸
   useEffect(() => {
@@ -137,28 +140,16 @@ const OptimizePage: React.FC = () => {
     }
   };
 
-  // --- 获取几何引擎信息 ---
-  const fetchGeometryEngine = async () => {
-    try {
-      setEngineLoading(true);
-      const response = await getGeometryEngine();
-      if (response.success && response.data) {
-        setGeometryEngine(response.data);
-        setSelectedEngine(response.data.current_engine);
-      } else {
-        console.error('获取几何引擎信息失败:', response.error);
-      }
-    } catch (error) {
-      console.error('获取几何引擎信息时发生错误:', error);
-    } finally {
-      setEngineLoading(false);
-    }
-  };
-
   useEffect(() => {
     fetchPresets();
-    fetchGeometryEngine();
   }, []);
+
+  // 若用户直接进入本页，确保全局引擎信息已加载
+  useEffect(() => {
+    if (!geometryEngine) {
+      fetchGeometryEngine();
+    }
+  }, [geometryEngine, fetchGeometryEngine]);
 
   // 页面加载时自动加载store中的多边形数据
   useEffect(() => {
@@ -254,13 +245,32 @@ const OptimizePage: React.FC = () => {
         max_iterations: values.method === 'genetic' ? 50 : 100,
       };
 
-      // 如果用户选择的引擎不是默认引擎，则通过 custom_params 传递
-      if (geometryEngine && selectedEngine !== geometryEngine.current_engine) {
-        if (!requestData.custom_params) {
-          requestData.custom_params = {};
-        }
-        requestData.custom_params.clip_engine = selectedEngine;
-        console.log(`[Frontend] Overriding clip_engine to: ${selectedEngine}`);
+      // 显式设置几何引擎
+      if (selectedEngine) {
+        requestData.clip_engine = selectedEngine;
+        console.log(`[Frontend] Set clip_engine: ${selectedEngine}`);
+      }
+      
+      // 提供延迟离散化配置（供 pyclipper/shapely 使用；OCC 将直接使用弧段）
+      const tess = tessellationPresets[previewTessPreset] || tessellationPresets.normal;
+      requestData.tessellation = tess;
+      console.log('[Frontend] Tessellation config:', tess);
+
+      // 根据全局数据获取模式，决定优化输入的几何类型
+      if (
+        dataAcqMode === 'bulge' &&
+        bulgePolyline &&
+        bulgePolyline.vertices &&
+        bulgePolyline.vertices.length > 0
+      ) {
+        requestData.geometry_input = 'bulge';
+        requestData.polyline = bulgePolyline;
+        console.log('[Frontend] geometry_input=bulge, vertices:', bulgePolyline.vertices.length);
+      } else {
+        requestData.geometry_input = 'polygon';
+        // 显式移除 polyline 以保持契约清晰
+        if (requestData.polyline) delete requestData.polyline;
+        console.log('[Frontend] geometry_input=polygon');
       }
       
       // 添加优化等级预设或自定义参数
@@ -447,35 +457,29 @@ const OptimizePage: React.FC = () => {
 
           {/* 参数设置 */}
           <Col xs={24} lg={8}>
-            {/* 几何引擎信息显示 */}
-            <Card 
-              title="几何引擎" 
-              size="small" 
-              style={{ marginBottom: 8 }}
-            >
-              {engineLoading ? (
-                <Text type="secondary">加载中...</Text>
-              ) : geometryEngine ? (
-                <Radio.Group
-                  onChange={(e) => setSelectedEngine(e.target.value)}
-                  value={selectedEngine}
-                >
-                  <Space direction="vertical">
-                    {Object.keys(geometryEngine.engine_descriptions)
-                      .filter(key => ['pythonocc', 'pyclipper', 'shapely'].includes(key)) // 只显示三个核心引擎
-                      .map(engineKey => (
-                        <Radio key={engineKey} value={engineKey}>
-                          {geometryEngine.engine_descriptions[engineKey] || engineKey}
-                          {engineKey === 'pythonocc' && <Tag color="blue">高精度</Tag>}
-                          {engineKey === 'pyclipper' && <Tag color="green">高性能</Tag>}
-                        </Radio>
-                      ))
-                    }
-                  </Space>
-                </Radio.Group>
-              ) : (
-                <Text type="secondary">无法获取引擎信息</Text>
-              )}
+            {/* 全局只读设置展示 */}
+            <Card title="全局设置" size="small" style={{ marginBottom: 8 }}>
+              <Space direction="vertical">
+                <div>
+                  <Text type="secondary">几何引擎:</Text>{' '}
+                  <Tag color="blue">{selectedEngine || '未选择'}</Tag>
+                  {geometryEngine && selectedEngine ? (
+                    <Text type="secondary" style={{ marginLeft: 8 }}>
+                      {geometryEngine.engine_descriptions?.[selectedEngine] || ''}
+                    </Text>
+                  ) : null}
+                </div>
+                <div>
+                  <Text type="secondary">离散化质量:</Text>{' '}
+                  <Tag>{previewTessPreset}</Tag>
+                  <Text type="secondary" style={{ marginLeft: 8 }}>
+                    {(() => {
+                      const t = tessellationPresets[previewTessPreset] || tessellationPresets.normal;
+                      return `${t.max_angle_deg}° / ${t.max_length}m`;
+                    })()}
+                  </Text>
+                </div>
+              </Space>
             </Card>
             
             <Card title="优化参数" style={{ marginBottom: 16 }}>
@@ -547,7 +551,7 @@ const OptimizePage: React.FC = () => {
                 <Form.Item label="砖缝模式">
                   <Select
                     defaultValue="fixed"
-                    onChange={(value) => {
+                    onChange={() => {
                       // 在这里添加处理模式切换的逻辑
                     }}
                   >
